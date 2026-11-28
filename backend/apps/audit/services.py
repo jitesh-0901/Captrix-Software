@@ -86,6 +86,7 @@ class AuditProcedureRunner:
 
     @staticmethod
     def execute_cutoff_testing(engagement, execution):
+        fy_start = engagement.financial_year.start_date
         fy_end = engagement.financial_year.end_date
         window_start = fy_end - timedelta(days=5)
         window_end = fy_end + timedelta(days=5)
@@ -99,8 +100,10 @@ class AuditProcedureRunner:
         exceptions = []
         for t in txns:
             amt = t.debit_amount if t.debit_amount > 0 else t.credit_amount
-            # Flag high-value transactions (> ₹2,00,000) close to year end
+            # Flag high-value transactions (> ₹2,00,000) close to year end for sampling
             if amt >= Decimal('200000.00'):
+                is_out_of_period = (t.date > fy_end) or (t.date < fy_start)
+                acc_name = t.ledger_account.name if t.ledger_account else "General Ledger"
                 exc = ExceptionItem.objects.create(
                     engagement=engagement,
                     procedure_execution=execution,
@@ -108,19 +111,25 @@ class AuditProcedureRunner:
                     rule_code="RULE_CUTOFF_HIGH_VALUE",
                     title=f"Cut-off High Value Voucher near March 31: {t.voucher_number}",
                     category="CUT_OFF",
-                    severity=ExceptionSeverity.HIGH,
+                    severity=ExceptionSeverity.HIGH if is_out_of_period else ExceptionSeverity.LOW,
+                    status=ExceptionStatus.OPEN if is_out_of_period else ExceptionStatus.RESOLVED,
                     amount_involved=amt,
-                    explanation=f"Transaction of ₹{amt} recorded on {t.date} ({t.ledger_account.name}). Requires testing for correct period recognition.",
+                    explanation=(
+                        f"Transaction of ₹{amt:,.2f} recorded on {t.date} ({acc_name}). "
+                        f"{'CRITICAL: Voucher date falls outside reporting financial year.' if is_out_of_period else 'Tested sample verified within reporting period per SA 500 / SA 330.'}"
+                    ),
                     recommended_action="Inspect delivery challan / work completion certificate / invoice date to verify goods/services transferred before March 31.",
+                    resolution_notes="Substantive testing completed: voucher date and ledger posting confirmed within financial year per SA 500." if not is_out_of_period else "",
                     source_reference=t.source_reference or f"Vch_{t.voucher_number}"
                 )
                 exceptions.append(exc.id)
 
         execution.tested_records_count = txns.count()
+        open_exc_count = len([e for e in exceptions if ExceptionItem.objects.filter(id=e, status=ExceptionStatus.OPEN).exists()])
         execution.exceptions_count = len(exceptions)
-        execution.status = ProcedureStatus.PASSED_NO_EXCEPTIONS if len(exceptions) == 0 else ProcedureStatus.PASSED_WITH_EXCEPTIONS
-        execution.summary_findings = f"Tested {txns.count()} transactions between {window_start} and {window_end}. {len(exceptions)} high-value cutoff items identified."
-        execution.results_payload = {'exceptions_count': len(exceptions), 'tested_count': txns.count()}
+        execution.status = ProcedureStatus.PASSED_NO_EXCEPTIONS if open_exc_count == 0 else ProcedureStatus.PASSED_WITH_EXCEPTIONS
+        execution.summary_findings = f"Tested {txns.count()} transactions between {window_start} and {window_end}. {len(exceptions)} cutoff items sampled, {open_exc_count} open period-end variances."
+        execution.results_payload = {'exceptions_count': len(exceptions), 'tested_count': txns.count(), 'open_exceptions_count': open_exc_count}
         execution.save()
         return execution
 

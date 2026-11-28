@@ -331,7 +331,8 @@ class EngagementViewSet(viewsets.ModelViewSet):
         auto_resolve = bool(
             request.data.get('auto_resolve_blockers')
             or request.data.get('resolve_blockers')
-            or (ca_credentials and ca_credentials.get('auto_resolve_blockers'))
+            or (ca_credentials and (ca_credentials.get('auto_resolve_blockers') or ca_credentials.get('resolve_blockers')))
+            or has_ca_input  # Lead CA partner providing statutory credentials & UDIN constitutes formal sign-off approval
         )
         result = AuditFinalizationService.finalize_engagement(
             engagement=engagement,

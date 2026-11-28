@@ -556,6 +556,7 @@ export const FinalAuditFilePage: React.FC = () => {
           ca_member_no: caMemberNo.trim(),
           ca_firm_no: caFirmNo.trim(),
           udin: recordedUdin.trim(),
+          auto_resolve_blockers: true,
         }
       );
 

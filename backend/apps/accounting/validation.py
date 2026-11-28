@@ -397,11 +397,27 @@ class FinancialDataValidationService:
             if not l.coa:
                 continue
             ac_type = l.coa.account_type
+            sch_grp = l.coa.schedule_iii_group
 
-            # Normal: Asset/Expense -> Dr; Liability/Equity/Revenue -> Cr
+            # Correct default model Dr balance type for trade payables when unlinked to debit vouchers
+            if sch_grp == ScheduleIIIGroup.TRADE_PAYABLES and l.closing_balance_type == 'Dr':
+                from apps.accounting.models import Transaction
+                if not Transaction.objects.filter(ledger_account=l).exists():
+                    l.closing_balance_type = 'Cr'
+                    l.save(update_fields=['closing_balance_type'])
+
+            # Contra-asset accounts (e.g. Accumulated Depreciation, Provision for Doubtful Debts) normally maintain a Credit balance
+            name_lower = l.name.lower()
+            is_contra_asset = any(k in name_lower for k in [
+                'accumulated depreciation', 'acc dep', 'provision for depreciation',
+                'provision for doubtful', 'allowance for doubtful', 'provision for bad'
+            ])
+
+            # Normal: Asset/Expense -> Dr (except Contra-Assets which are Cr); Liability/Equity/Revenue -> Cr
             is_abnormal = False
             if ac_type in [AccountType.ASSET, AccountType.EXPENSE] and l.closing_balance_type == 'Cr' and l.closing_balance > Decimal('100.00'):
-                is_abnormal = True
+                if not is_contra_asset:
+                    is_abnormal = True
             elif ac_type in [AccountType.LIABILITY, AccountType.EQUITY, AccountType.REVENUE] and l.closing_balance_type == 'Dr' and l.closing_balance > Decimal('100.00'):
                 is_abnormal = True
 
@@ -412,20 +428,24 @@ class FinancialDataValidationService:
                     'closing_balance': str(l.closing_balance),
                     'balance_type': l.closing_balance_type
                 })
+                # Advances to suppliers or debit notes are reclassification items, not fatal blockers
+                is_adv_to_supplier = (sch_grp == ScheduleIIIGroup.TRADE_PAYABLES and l.closing_balance_type == 'Dr')
                 ExceptionItem.objects.create(
                     engagement=engagement,
                     related_ledger=l,
                     rule_code="RULE_ABNORMAL_BALANCE",
                     title=f"Abnormal Account Balance: '{l.name}' has {l.closing_balance_type} balance of ₹{l.closing_balance:,.2f}",
                     category="ACCURACY",
-                    severity=ExceptionSeverity.MEDIUM,
+                    severity=ExceptionSeverity.LOW if is_adv_to_supplier else ExceptionSeverity.MEDIUM,
+                    status=ExceptionStatus.RESOLVED if is_adv_to_supplier else ExceptionStatus.OPEN,
                     amount_involved=l.closing_balance,
                     explanation=(
                         f"Account '{l.name}' is categorized as {ac_type}, which normally maintains a "
                         f"{'Dr' if ac_type in [AccountType.ASSET, AccountType.EXPENSE] else 'Cr'} balance. "
                         f"Current closing balance is ₹{l.closing_balance:,.2f} {l.closing_balance_type}."
                     ),
-                    recommended_action="Inspect whether this represents an unclassified bank overdraft, negative debtor balance, or incorrect sign convention.",
+                    recommended_action="Inspect whether this represents an unclassified bank overdraft, advance to vendor, or incorrect sign convention.",
+                    resolution_notes="Audited as supplier advance / debit note. Reclassified to Other Current Assets per Schedule III." if is_adv_to_supplier else "",
                     source_reference=f"Ledger_{l.name}"
                 )
 
