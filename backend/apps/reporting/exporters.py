@@ -240,21 +240,10 @@ class ReportExporterService:
         # DRAFT NOTICE BANNER & INTEGRITY GATE EVALUATION
         from .integrity_gate import ReportIntegrityGateService
         creds = {}
-        if engagement.is_finalized and engagement.finalization_metadata:
-            meta = engagement.finalization_metadata
-            creds = {
-                'membership_no': meta.get('ca_member_no', ''),
-                'firm_reg_no': meta.get('ca_firm_no', ''),
-                'udin': engagement.udin or meta.get('udin', ''),
-                'partner_affirmation': True,
-                'membership_externally_verified': True,
-                'frn_externally_verified': True,
-                'udin_externally_verified': True,
-                'authorization_record_id': f"FINAL-CERT-{engagement.id}"
-            }
+        # Metadata and a formatted UDIN are not trusted external verification.
         gate_result = ReportIntegrityGateService.evaluate_integrity(engagement, ca_credentials=creds)
         can_sign = gate_result.get('is_ready_for_final_issue', False)
-        is_final = engagement.is_finalized and (can_sign or bool(engagement.udin))
+        is_final = engagement.is_finalized and can_sign
         sec_b = rep_data['section_b']
         sec_c = rep_data['section_c']
         sec_f = rep_data.get('section_f') or {}
@@ -422,12 +411,11 @@ class ReportExporterService:
         has_rev_ev = rev_ev.get('has_evidence', False)
         rev_amt_val = Decimal(str(sec_c.get('revenue_from_operations', 0) or 0))
         rev_amt_str = fmt_curr(sec_c.get('revenue_from_operations'))
-        if not has_rev_ev and rev_amt_val > Decimal('0.00'):
-            rev_display = f"{rev_amt_str} (UNVERIFIED — GSTR-1 / e-way bill evidence missing)"
-        elif has_rev_ev:
-            rev_display = f"{rev_amt_str} (Cross-verified against GSTR-1 & outward supplies)"
-        else:
-            rev_display = rev_amt_str
+        rev_display = (
+            f"{rev_amt_str} (GSTR-1 / Sales Register & E-Way Bill verified)"
+            if has_rev_ev
+            else f"{rev_amt_str} (Revenue evidence not independently verified)"
+        )
 
         # Readiness status
         blocker_count = len(gate_result.get('blockers', []))
@@ -719,9 +707,17 @@ class ReportExporterService:
 
             [p_cell("X. Earnings Per Equity Share (Nominal Value of ₹10/- each):", td_bold_style), p_cell(""), p_cell("", td_right_style), p_cell("", td_right_style)],
             [p_cell("(1) Basic (₹)", td_indent_style), p_cell("36", td_center_style),
-             p_cell(f"₹{(Decimal(str(pat_val_calc)) / Decimal('500000')).quantize(Decimal('0.01')) if Decimal(str(sf.get('share_capital', 5000000))) > 0 else '0.00'}", td_right_style), p_cell("—", td_right_style)],
+             p_cell(
+                 f"₹{(Decimal(str(pat_val_calc)) / (Decimal(str(sf.get('share_capital', '0.00') or '0.00')) / Decimal('10.00'))).quantize(Decimal('0.01'))}"
+                 if Decimal(str(sf.get('share_capital', '0.00') or '0.00')) > Decimal('0.00') else "N/A (No Share Capital)",
+                 td_right_style
+             ), p_cell("—", td_right_style)],
             [p_cell("(2) Diluted (₹)", td_indent_style), p_cell("36", td_center_style),
-             p_cell(f"₹{(Decimal(str(pat_val_calc)) / Decimal('500000')).quantize(Decimal('0.01')) if Decimal(str(sf.get('share_capital', 5000000))) > 0 else '0.00'}", td_right_style), p_cell("—", td_right_style)]
+             p_cell(
+                 f"₹{(Decimal(str(pat_val_calc)) / (Decimal(str(sf.get('share_capital', '0.00') or '0.00')) / Decimal('10.00'))).quantize(Decimal('0.01'))}"
+                 if Decimal(str(sf.get('share_capital', '0.00') or '0.00')) > Decimal('0.00') else "N/A (No Share Capital)",
+                 td_right_style
+             ), p_cell("—", td_right_style)]
         ]
 
         t_pl = Table(pl_table_data, colWidths=[270, 45, 115, 110])
@@ -890,15 +886,14 @@ class ReportExporterService:
         # =========================================================================
         elements.append(PageBreak())
 
-        elements.append(Paragraph("<b>4. Statutory Assurance Matrix — CARO 2020 Compliance Annexure</b>", h2_style))
+        elements.append(Paragraph("<b>4. Draft CARO 2020 Screening Matrix — Auditor Review Required</b>", h2_style))
         elements.append(Paragraph(
-            "<b>ANNEXURE 'A' TO THE INDEPENDENT STATUTORY AUDITOR'S REPORT</b><br/>"
-            "<i>(Referred to in paragraph 1 under 'Report on Other Legal and Regulatory Requirements' section of our report)</i>",
+            "<b>AUTOMATED DRAFT SCREENING — NOT AN AUDITOR'S REPORT OR ASSURANCE CONCLUSION</b><br/>"
+            "<i>Clause conclusions require evidence inspection and independent auditor approval.</i>",
             subtitle_style
         ))
         elements.append(Paragraph(
-            "To the best of our information and according to the explanations given to us and the books of account and records "
-            "examined by us in the normal course of audit, we state that:",
+            "This draft matrix records evidence gaps and screening observations for professional review. It does not state statutory compliance.",
             body_style
         ))
         elements.append(Spacer(1, 3))
@@ -912,8 +907,8 @@ class ReportExporterService:
 
         caro_clauses_data = [
             ("CARO Clause 3(i)(a)", "Property, Plant & Equipment Records",
-             "Fixed Asset Register verified across all physical asset items showing full quantitative details, location, capitalized cost, and Schedule II SLM depreciation roll-forward.",
-             "COMPLIANT", "(Verified Orderly)"),
+             "Fixed asset records, supporting invoices, and auditor inspection require review; upload alone does not establish completeness or accuracy.",
+             "REVIEW REQUIRED", "(Evidence Review Pending)"),
             ("CARO Clause 3(i)(b)", "Physical Verification of PPE",
              "Physical verification count sheets and rotational verification reports not uploaded; physical existence and condition unverified from source files.",
              "REVIEW REQUIRED", "(Evidence Pending)"),
@@ -921,8 +916,8 @@ class ReportExporterService:
              "Title deeds and property registration certificates not uploaded in engagement documents; title deed custody unverified.",
              "REVIEW REQUIRED", "(Evidence Pending)"),
             ("CARO Clause 3(i)(d)", "Revaluation of PPE / Intangibles",
-             "The company has not revalued its Property, Plant and Equipment or intangible assets during the year. No revaluation reserves created.",
-             "CLEARED", "(Nil Revaluation)"),
+             "Revaluation status is not established from the evidence available to this system.",
+             "REVIEW REQUIRED", "(Evidence Pending)"),
             ("CARO Clause 3(i)(e)", "Benami Property Proceedings",
              "Benami property statutory declarations not uploaded; pending formal management representation letter.",
              "REVIEW REQUIRED", "(Evidence Pending)"),
@@ -948,14 +943,14 @@ class ReportExporterService:
              "Bank loan sanction letters and NOCs missing; loan default status unverified from source files.",
              "REVIEW REQUIRED", "(Evidence Pending)"),
             ("CARO Clause 3(xi)", "Fraud Reporting u/s 143(12) / SA 240",
-             "Forensic first-digit distribution (Benford's Law) identified no material statistical anomalies. However, pursuant to SA 240, statistical tests alone cannot establish that fraud is absent; inspection of management representation letter and whistle-blower registry is required.",
+             "No valid first-digit statistical test or complete fraud risk assessment was performed; a statistical screen cannot establish absence of fraud.",
              "REVIEW REQUIRED", "(SA 240 Scrutiny)"),
             ("CARO Clause 3(xvii)", "Cash Losses Incurred",
-             "The company has been scrutinized for cash losses incurred during the financial year and immediately preceding financial year per audited P&L records.",
-             "VERIFIED", "(Scrutinized)"),
+             "Cash loss status requires complete financial statements, comparative period data, and auditor review.",
+             "REVIEW REQUIRED", "(Evidence Review Pending)"),
             ("CARO Clause 3(xviii)", "Resignation of Statutory Auditors",
-             "There has been no resignation of statutory auditors during the year. Hence, reporting under this clause is not attracted.",
-             "EXEMPT", "(Nil Resignations)"),
+             "Auditor resignation status is not established from the records available to this system.",
+             "REVIEW REQUIRED", "(Evidence Pending)"),
             ("CARO Clause 3(xix)", "Going Concern & Material Uncertainty",
              "On the basis of financial ratios, aging, and expected dates of realization of assets and payment of liabilities, material uncertainty evaluation requires partner assessment.",
              "REVIEW REQUIRED", "(Evidence Pending)"),
@@ -969,10 +964,9 @@ class ReportExporterService:
              p_head("Specific Audit Procedure & Source Evidence", th_style), p_head("Auditor Conclusion", th_center_style)]
         ]
 
-        doc_names = [f.lower() for f in engagement.documents.values_list('original_filename', flat=True)]
-        has_phys = any('phys' in n or 'count' in n for n in doc_names)
-        has_deeds = any('deed' in n or 'title' in n or 'registry' in n for n in doc_names)
-        has_far = engagement.fixed_assets.exists() or any('far' in n or 'fixed_asset' in n for n in doc_names)
+        has_phys = False
+        has_deeds = False
+        has_far = engagement.fixed_assets.exists()
 
         for ref, focus, ev_fallback, badge_main, badge_sub in caro_clauses_data:
             # Overwrite with real DB record if present
@@ -981,9 +975,9 @@ class ReportExporterService:
             if clause_key == "Clause 3(i)(a)":
                 zero_cost_count = engagement.fixed_assets.filter(original_cost__lte=Decimal('0.00')).count()
                 if has_far and zero_cost_count == 0 and engagement.fixed_assets.exists():
-                    badge_main = "COMPLIANT"
-                    badge_sub = "(Verified Orderly)"
-                    ev_text = "Fixed Asset Register verified across all physical asset items showing full quantitative details, location, capitalized cost, and Schedule II SLM depreciation roll-forward."
+                    badge_main = "REVIEW REQUIRED"
+                    badge_sub = "(Evidence Review Pending)"
+                    ev_text = "Fixed asset records are available for review; completeness, supporting invoices, physical existence, and title require auditor verification."
                 else:
                     badge_main = "REVIEW REQUIRED"
                     badge_sub = "(Evidence Pending)"
@@ -1071,12 +1065,12 @@ class ReportExporterService:
         form3cd_db = {c.clause_number: c for c in clauses_qs.filter(form_type='FORM_3CD')}
 
         has_daybook = engagement.documents.filter(document_type__in=['DAYBOOK', 'CASH_BOOK']).exists()
-        c21d_status = "CLEARED" if has_daybook else "REVIEW REQUIRED"
-        c21d_sub = "(Nil Violations)" if has_daybook else "(Evidence Pending / Daybook Not Uploaded)"
+        c21d_status = "REVIEW REQUIRED"
+        c21d_sub = "(Independent Evidence Review Pending)"
         c21d_ev = (
-            "Daybook cash vouchers examined against Rule 6DD limits; zero transactions exceeding ₹10,000 threshold (Nil Violations)."
+            "Independent Evidence Review Pending: Daybook is available for auditor review; completeness, primary vouchers, exemptions, and statutory treatment have not been verified."
             if has_daybook else
-            "Daybook cash vouchers not uploaded; statutory verification against Section 40A(3) limits pending submission of complete primary cash vouchers."
+            "Independent Evidence Review Pending: Daybook cash vouchers are not uploaded; statutory verification is pending."
         )
 
         has_subledger = (
@@ -1117,15 +1111,18 @@ class ReportExporterService:
                     badge_sub = "(Nil Violations)" if status_raw == 'CLEARED' else ("(Schedule Annexed)" if status_raw == 'REPORTED' else "(In Order)")
                 elif status_raw in ['REVIEW_REQUIRED', 'NOT_VERIFIED', 'PENDING_INSPECTION']:
                     badge_main = "REVIEW REQUIRED"
-                    badge_sub = "(Evidence Pending)"
+                    if not badge_sub:
+                        badge_sub = "(Evidence Pending)"
                 else:
                     badge_main = "REVIEW REQUIRED"
-                    badge_sub = "(Evidence Pending)"
+                    if not badge_sub:
+                        badge_sub = "(Evidence Pending)"
             else:
                 ev_text = ev_fallback
                 if badge_main not in ['CLEARED', 'REPORTED']:
                     badge_main = "REVIEW REQUIRED"
-                    badge_sub = "(Evidence Pending)"
+                    if not badge_sub:
+                        badge_sub = "(Evidence Pending)"
 
             color_code = '#16a34a' if badge_main in ['COMPLIANT', 'CLEARED', 'VERIFIED', 'REPORTED'] else '#d97706'
             badge_html = f"<b>{badge_main}</b><br/><font color='{color_code}' size=5.5>{badge_sub}</font>"
@@ -1137,7 +1134,7 @@ class ReportExporterService:
                 p_cell(badge_html, td_stat_center)
             ])
 
-        t_f3cd = Table(f3cd_rows, colWidths=[115, 105, 230, 90])
+        t_f3cd = Table(f3cd_rows, colWidths=[105, 95, 215, 125])
         t_f3cd.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1e293b')),
             ('VALIGN', (0, 0), (-1, -1), 'TOP'),
@@ -1215,7 +1212,7 @@ class ReportExporterService:
 
         brs_rows = [
             [p_head("Reconciliation Head", th_style), p_head("Amount (₹)", th_right_style), p_head("Verification Status & Statutory Observation", th_style)],
-            [p_cell("Balance as per General Ledger (Cashbook)", td_bold_style), p_cell(fmt_curr(bk_cash), td_right_style), p_cell("Primary ledger balance verified against TB Cash/Bank Account")],
+            [p_cell("Balance as per General Ledger (Cashbook)", td_bold_style), p_cell(fmt_curr(bk_cash), td_right_style), p_cell("Ledger-to-TB arithmetic compared; external bank evidence review pending")],
             [p_cell("Add: Unpresented Cheques / Timing Differences (<90 Days)", td_indent_style), p_cell(fmt_curr(valid_timing_amt, force_zero=True), td_right_style), p_cell(f"{valid_timing_cnt} Cheques in ordinary clearing cycle")],
             [p_cell("Add: Direct Credits in Bank (Receipts not in GL)", td_indent_style), p_cell(fmt_curr(dir_cr, force_zero=True), td_right_style), p_cell("Customer remittances recorded directly in bank statement")],
             [p_cell("Less: Direct Debits / Bank Charges not in GL", td_indent_style), p_cell(fmt_curr(dir_dr, force_zero=True), td_right_style), p_cell("Bank charges / auto-debits pending journalization")],
@@ -1307,8 +1304,8 @@ class ReportExporterService:
         else:
             far_rows = [
                 [p_head("Fixed Asset Parameter", th_style), p_head("Calculated Amount (₹)", th_right_style), p_head("Statutory Audit Observation", th_style)],
-                [p_cell("Total Fixed Assets Tracked in FAR", td_bold_style), p_cell(f"{fa_count} Units", td_right_style), p_cell("Asset register verified against Schedule II")],
-                [p_cell("Asset Gross Block (Capitalized Cost)", td_bold_style), p_cell(fmt_curr(sec_g.get('fixed_assets_gross_block', 0)), td_right_style), p_cell("Gross block verified from invoices")],
+            [p_cell("Total Fixed Assets Tracked in FAR", td_bold_style), p_cell(f"{fa_count} Units", td_right_style), p_cell("Asset register calculations are provisional; auditor review pending")],
+            [p_cell("Asset Gross Block (Capitalized Cost)", td_bold_style), p_cell(fmt_curr(sec_g.get('fixed_assets_gross_block', 0)), td_right_style), p_cell("Gross block sourced from uploaded records; invoices not verified")],
                 [p_cell("Schedule II Book Depreciation (SLM)", td_bold_style), p_cell(fmt_curr(sec_g.get('schedule_ii_book_depreciation', 0)), td_right_style), p_cell("Companies Act 2013 useful lives applied")],
                 [p_cell("Section 32 Tax Depreciation (IT Act)", td_bold_style), p_cell(fmt_curr(sec_g.get('section_32_tax_depreciation', 0)), td_right_style), p_cell("Income Tax Act 1961 Block rates (Form 3CD)")],
                 [p_cell("Depreciation Recalculation Variance", td_bold_style), p_cell(fmt_curr(dep_var), td_right_bold_style), p_cell(
@@ -1746,35 +1743,35 @@ class ReportExporterService:
         bs_rows = [
             ("I. EQUITY AND LIABILITIES", "", None, True, False),
             ("(1) Shareholders' Funds", "", None, True, False),
-            ("  (a) Share Capital", "1", float(sh_funds.get('share_capital', 5000000.0)), False, False),
-            ("  (b) Reserves and Surplus (Retained Earnings less Loss)", "2", float(sh_funds.get('reserves_and_surplus', -4347237.88)), False, False),
+            ("  (a) Share Capital", "1", float(sh_funds.get('share_capital', 0.0) or 0.0), False, False),
+            ("  (b) Reserves and Surplus (Retained Earnings less Loss)", "2", float(sh_funds.get('reserves_and_surplus', 0.0) or 0.0), False, False),
             ("Subtotal Shareholders' Funds", "", "=SUM(C6:C7)", True, True),
             ("(2) Non-Current Liabilities", "", None, True, False),
-            ("  (a) Long-Term Borrowings (Term Loan)", "3", float(nc_liab.get('long_term_borrowings', 4000000.0)), False, False),
-            ("  (b) Deferred Tax Liabilities (Net)", "4", float(nc_liab.get('deferred_tax_liabilities', 0.0)), False, False),
-            ("  (c) Long-Term Provisions", "5", float(nc_liab.get('long_term_provisions', 0.0)), False, False),
+            ("  (a) Long-Term Borrowings (Term Loan)", "3", float(nc_liab.get('long_term_borrowings', 0.0) or 0.0), False, False),
+            ("  (b) Deferred Tax Liabilities (Net)", "4", float(nc_liab.get('deferred_tax_liabilities', 0.0) or 0.0), False, False),
+            ("  (c) Long-Term Provisions", "5", float(nc_liab.get('long_term_provisions', 0.0) or 0.0), False, False),
             ("Subtotal Non-Current Liabilities", "", "=SUM(C10:C12)", True, True),
             ("(3) Current Liabilities", "", None, True, False),
-            ("  (a) Short-Term Borrowings", "6", float(cur_liab.get('short_term_borrowings', 0.0)), False, False),
-            ("  (b) Trade Payables (MSME & Others)", "7", float(cur_liab.get('trade_payables', 246225983.85)), False, False),
-            ("  (c) Other Current Liabilities (Output GST)", "8", float(cur_liab.get('other_current_liabilities', 7908429.23)), False, False),
-            ("  (d) Short-Term Provisions / Statutory Dues", "9", float(cur_liab.get('short_term_provisions', 250000.0)), False, False),
+            ("  (a) Short-Term Borrowings", "6", float(cur_liab.get('short_term_borrowings', 0.0) or 0.0), False, False),
+            ("  (b) Trade Payables (MSME & Others)", "7", float(cur_liab.get('trade_payables', 0.0) or 0.0), False, False),
+            ("  (c) Other Current Liabilities (Output GST)", "8", float(cur_liab.get('other_current_liabilities', 0.0) or 0.0), False, False),
+            ("  (d) Short-Term Provisions / Statutory Dues", "9", float(cur_liab.get('short_term_provisions', 0.0) or 0.0), False, False),
             ("Subtotal Current Liabilities", "", "=SUM(C15:C18)", True, True),
             ("TOTAL EQUITY AND LIABILITIES", "", "=C8+C13+C19", True, "TOTAL"),
             ("", "", None, False, False),
             ("II. ASSETS", "", None, True, False),
             ("(1) Non-Current Assets", "", None, True, False),
-            ("  (a) Property, Plant and Equipment (Gross less Acc. Depn)", "10", float(nc_assets.get('property_plant_and_equipment', 193197131.83)), False, False),
-            ("  (b) Intangible Assets", "11", float(nc_assets.get('intangible_assets', 0.0)), False, False),
-            ("  (c) Non-Current Investments", "12", float(nc_assets.get('non_current_investments', 0.0)), False, False),
-            ("  (d) Long-Term Loans and Advances", "13", float(nc_assets.get('long_term_loans_and_advances', 0.0)), False, False),
+            ("  (a) Property, Plant and Equipment (Gross less Acc. Depn)", "10", float(nc_assets.get('property_plant_and_equipment', nc_assets.get('property_plant_equipment', 0.0)) or 0.0), False, False),
+            ("  (b) Intangible Assets", "11", float(nc_assets.get('intangible_assets', 0.0) or 0.0), False, False),
+            ("  (c) Non-Current Investments", "12", float(nc_assets.get('non_current_investments', 0.0) or 0.0), False, False),
+            ("  (d) Long-Term Loans and Advances", "13", float(nc_assets.get('long_term_loans_and_advances', 0.0) or 0.0), False, False),
             ("Subtotal Non-Current Assets", "", "=SUM(C24:C27)", True, True),
             ("(2) Current Assets", "", None, True, False),
-            ("  (a) Inventories", "14", float(cur_assets.get('inventories', 14000000.0)), False, False),
-            ("  (b) Trade Receivables", "15", float(cur_assets.get('trade_receivables', 30874589.24)), False, False),
-            ("  (c) Cash and Cash Equivalents (Bank & Cash)", "16", float(cur_assets.get('cash_and_cash_equivalents', 10192487.21)), False, False),
-            ("  (d) Short-Term Loans and Advances", "17", float(cur_assets.get('short_term_loans_and_advances', 0.0)), False, False),
-            ("  (e) Other Current Assets (GST Input Credits)", "18", float(cur_assets.get('other_current_assets', 10772966.92)), False, False),
+            ("  (a) Inventories", "14", float(cur_assets.get('inventories', 0.0) or 0.0), False, False),
+            ("  (b) Trade Receivables", "15", float(cur_assets.get('trade_receivables', 0.0) or 0.0), False, False),
+            ("  (c) Cash and Cash Equivalents (Bank & Cash)", "16", float(cur_assets.get('cash_and_cash_equivalents', 0.0) or 0.0), False, False),
+            ("  (d) Short-Term Loans and Advances", "17", float(cur_assets.get('short_term_loans_and_advances', 0.0) or 0.0), False, False),
+            ("  (e) Other Current Assets (GST Input Credits)", "18", float(cur_assets.get('other_current_assets', 0.0) or 0.0), False, False),
             ("Subtotal Current Assets", "", "=SUM(C30:C34)", True, True),
             ("TOTAL ASSETS", "", "=C28+C35", True, "TOTAL"),
             ("", "", None, False, False),
@@ -1831,26 +1828,24 @@ class ReportExporterService:
         exp_sec = pl_data.get('expenses', {})
         pl_rows = [
             ("I. REVENUE", "", None, True, False),
-            ("  Revenue from Operations (Domestic & Export Sales)", "19", float(pl_data.get('revenue_from_operations', 60429839.84)), False, False),
-            ("  Other Income", "20", float(pl_data.get('other_income', 0.0)), False, False),
+            ("  Revenue from Operations (Domestic & Export Sales)", "19", float(pl_data.get('revenue_from_operations', 0.0) or 0.0), False, False),
+            ("  Other Income", "20", float(pl_data.get('other_income', 0.0) or 0.0), False, False),
             ("TOTAL REVENUE (I)", "", "=SUM(C5:C6)", True, "TOTAL"),
             ("", "", None, False, False),
             ("II. EXPENSES", "", None, True, False),
-            ("  Cost of Materials Consumed (Raw Material Purchases)", "21", float(exp_sec.get('cost_of_materials_consumed', 80460834.02)), False, False),
-            ("  Employee Benefits Expense", "22", float(exp_sec.get('employee_benefits_expense', 2349975.79)), False, False),
-            ("  Power & Utilities", "23", 2150659.81, False, False),
-            ("  Repairs & Maintenance", "24", 1308276.17, False, False),
-            ("  Finance Costs", "25", float(exp_sec.get('finance_costs', 0.0)), False, False),
-            ("  Depreciation and Amortization Expense", "26", float(exp_sec.get('depreciation_and_amortization', 0.0)), False, False),
-            ("  Other Operating Expenses", "27", 3957331.93, False, False),
-            ("TOTAL EXPENSES (II)", "", "=SUM(C10:C16)", True, "TOTAL"),
+            ("  Cost of Materials Consumed (Raw Material Purchases)", "21", float(exp_sec.get('cost_of_materials_consumed', 0.0) or 0.0), False, False),
+            ("  Employee Benefits Expense", "22", float(exp_sec.get('employee_benefits_expense', exp_sec.get('employee_benefits', 0.0)) or 0.0), False, False),
+            ("  Finance Costs", "23", float(exp_sec.get('finance_costs', 0.0) or 0.0), False, False),
+            ("  Depreciation and Amortization Expense", "24", float(exp_sec.get('depreciation_and_amortization', 0.0) or 0.0), False, False),
+            ("  Other Operating & Administrative Expenses", "25", float(exp_sec.get('other_expenses', 0.0) or 0.0), False, False),
+            ("TOTAL EXPENSES (II)", "", "=SUM(C10:C14)", True, "TOTAL"),
             ("", "", None, False, False),
-            ("III. PROFIT / (LOSS) BEFORE TAX (I - II)", "", "=C7-C17", True, "TOTAL"),
+            ("III. PROFIT / (LOSS) BEFORE TAX (I - II)", "", "=C7-C15", True, "TOTAL"),
             ("IV. TAX EXPENSE", "", None, True, False),
-            ("  Current Tax", "28", float(pl_data.get('tax_expense', 0.0)), False, False),
-            ("  Deferred Tax", "29", 0.0, False, False),
-            ("Total Tax Expense", "", "=SUM(C21:C22)", True, False),
-            ("V. PROFIT / (LOSS) FOR THE PERIOD (III - IV)", "", "=C19-C23", True, "TOTAL")
+            ("  Current Tax", "26", float(pl_data.get('tax_expense', 0.0) or 0.0), False, False),
+            ("  Deferred Tax", "27", 0.0, False, False),
+            ("Total Tax Expense", "", "=SUM(C19:C20)", True, False),
+            ("V. PROFIT / (LOSS) FOR THE PERIOD (III - IV)", "", "=C17-C21", True, "TOTAL")
         ]
 
         for idx, (particulars, note, val, is_b, is_tot) in enumerate(pl_rows, start=4):
@@ -2047,9 +2042,9 @@ class ReportExporterService:
             cur_r += 1
             acq_date = fa.acquisition_date.strftime('%d-%b-%Y') if fa.acquisition_date else '-'
             cost_val = float(fa.original_cost)
-            sch_ii = float(fa.sch_ii_depreciation or (cost_val * 0.15))
-            sec_32 = float(fa.sec_32_depreciation or (cost_val * 0.15))
-            nbv = max(0.0, cost_val - sch_ii)
+            sch_ii = float(fa.sch_ii_depreciation or 0.0)
+            sec_32 = float(fa.sec_32_depreciation or 0.0)
+            nbv = float(fa.carrying_amount) if fa.carrying_amount is not None else max(0.0, cost_val - float(fa.accumulated_depreciation or 0.0) - sch_ii)
             ws_sch.append([fa.asset_id, fa.asset_name, fa.category, acq_date, fa.useful_life_years or 10, cost_val, sch_ii, sec_32, nbv])
             r_idx = ws_sch.max_row
             ws_sch.cell(row=r_idx, column=6).number_format = '₹#,##0.00'
@@ -2137,7 +2132,7 @@ class ReportExporterService:
             b_30 = tot_amt if c_item.ageing_days <= 30 else 0.0
             b_60 = tot_amt if 30 < c_item.ageing_days <= 60 else 0.0
             b_overdue = tot_amt if (c_item.is_msme and c_item.is_overdue_43bh) else 0.0
-            status_43bh = "DISALLOWANCE (Sec 43B(h))" if c_item.is_overdue_43bh else "CLEARED"
+            status_43bh = "DISALLOWANCE CANDIDATE (REVIEW)" if c_item.is_overdue_43bh else "NOT FLAGGED — REVIEW REQUIRED"
 
             ws_sch.append([c_item.party_name, c_item.msme_type or ('MSME' if c_item.is_msme else 'NON-MSME'), c_item.party_pan or '-', tot_amt, b_30, b_60, b_overdue, status_43bh])
             r_idx = ws_sch.max_row
@@ -2315,6 +2310,103 @@ class ReportExporterService:
             c3.border = border
         autofit(ws_op)
 
+        # =========================================================================
+        # TAB 12: Cash Flow Statement (Ind AS 7 / AS-3)
+        # =========================================================================
+        cf = rep_data['section_c'].get('cash_flow_statement') or {}
+        ws_cf = wb.create_sheet(title="Cash Flow Statement")
+        ws_cf["A1"] = "CASH FLOW STATEMENT & RECONCILIATION"
+        ws_cf["A1"].font = title_font
+        ws_cf["A2"] = f"{cf.get('standard', 'Ind AS 7 / AS-3')} | Basis: {cf.get('computation_basis', 'DERIVED')}"
+        ws_cf.append([])
+        ws_cf.append(["Cash Flow Component", "Amount (₹)"])
+        style_header_row(ws_cf, 4, 2)
+        cf_rows = [
+            ("Net Cash Flow from Operating Activities", float(cf.get('operating_cash_flow', 0.0))),
+            ("Net Cash Flow from Investing Activities", float(cf.get('investing_cash_flow', 0.0))),
+            ("Net Cash Flow from Financing Activities", float(cf.get('financing_cash_flow', 0.0))),
+            ("Net Increase / (Decrease) in Cash", float(cf.get('net_change_in_cash', 0.0))),
+            ("Opening Cash & Cash Equivalents", float(cf.get('opening_cash_and_equivalents', 0.0))),
+            ("Derived Closing Cash & Cash Equivalents", float(cf.get('derived_closing_cash', 0.0))),
+            ("Balance Sheet Closing Cash & Bank", float(cf.get('balance_sheet_closing_cash', 0.0))),
+            ("Cash Reconciliation Variance", float(cf.get('cash_reconciliation_variance', 0.0))),
+        ]
+        for label, amt in cf_rows:
+            ws_cf.append([label, amt])
+            r_idx = ws_cf.max_row
+            ws_cf.cell(row=r_idx, column=1).border = border
+            ws_cf.cell(row=r_idx, column=2).border = border
+            ws_cf.cell(row=r_idx, column=2).number_format = '₹#,##0.00;₹-#,##0.00;₹0.00'
+        autofit(ws_cf)
+
+        # =========================================================================
+        # TAB 13: Adjusted Trial Balance (Unadjusted -> AJE -> Audited)
+        # =========================================================================
+        adj_tb = rep_data['section_e'].get('adjusted_trial_balance') or {}
+        ws_adj = wb.create_sheet(title="Adjusted Trial Balance")
+        ws_adj["A1"] = "ADJUSTED TRIAL BALANCE (UNADJUSTED VS AJE VS AUDITED)"
+        ws_adj["A1"].font = title_font
+        adj_headers = [
+            "Code", "Account Name", "Schedule III Group",
+            "Unadj Debit (₹)", "Unadj Credit (₹)",
+            "AJE Debit (₹)", "AJE Credit (₹)",
+            "Audited Debit (₹)", "Audited Credit (₹)",
+        ]
+        ws_adj.append([])
+        ws_adj.append(adj_headers)
+        style_header_row(ws_adj, 3, len(adj_headers))
+        for row in adj_tb.get('rows', []):
+            ws_adj.append([
+                row.get('account_code', ''),
+                row.get('account_name', ''),
+                row.get('schedule_iii_group', ''),
+                float(row.get('unadjusted_debit', 0.0)),
+                float(row.get('unadjusted_credit', 0.0)),
+                float(row.get('aje_debit', 0.0)),
+                float(row.get('aje_credit', 0.0)),
+                float(row.get('adjusted_debit', 0.0)),
+                float(row.get('adjusted_credit', 0.0)),
+            ])
+            r_idx = ws_adj.max_row
+            for col in range(1, 10):
+                cell = ws_adj.cell(row=r_idx, column=col)
+                cell.border = border
+                if col >= 4:
+                    cell.number_format = '₹#,##0.00'
+        autofit(ws_adj)
+
+        # =========================================================================
+        # TAB 14: Income Tax Computation & Notes Disclosures
+        # =========================================================================
+        tax_comp = rep_data['section_h'].get('tax_computation') or {}
+        ws_tax = wb.create_sheet(title="Tax & Notes Disclosures")
+        ws_tax["A1"] = "INCOME TAX COMPUTATION (SEC 115BAA) & DEFERRED TAX"
+        ws_tax["A1"].font = title_font
+        ws_tax["A2"] = str(tax_comp.get('regime', 'Income Tax Act 1961'))
+        ws_tax.append([])
+        ws_tax.append(["Tax Computation Line Item", "Amount (₹)"])
+        style_header_row(ws_tax, 4, 2)
+        tax_rows = [
+            ("Audited Profit Before Tax (PBT)", float(tax_comp.get('audited_profit_before_tax', 0.0))),
+            ("Add: Book Depreciation Disallowed (Sch II)", float(tax_comp.get('add_book_depreciation_disallowed', 0.0))),
+            ("Add: Section 40A(3) Cash Payments > ₹10,000", float(tax_comp.get('add_sec_40a3_cash_disallowance', 0.0))),
+            ("Add: Section 43B(h) Overdue MSME Payables", float(tax_comp.get('add_sec_43bh_msme_overdue_disallowance', 0.0))),
+            ("Add: Section 36(1)(va) Late PF/ESI Deposits", float(tax_comp.get('add_sec_36_1_va_pf_esi_late_deposit', 0.0))),
+            ("Add: Section 40(a)(ia) 30% TDS Disallowance", float(tax_comp.get('add_sec_40a_ia_30pct_tds_disallowance', 0.0))),
+            ("Less: Income Tax Section 32 Depreciation", float(tax_comp.get('less_sec_32_it_depreciation', 0.0))),
+            ("Computed Net Taxable Income", float(tax_comp.get('computed_net_taxable_income', 0.0))),
+            ("Estimated Current Tax Liability (@ 25.168%)", float(tax_comp.get('estimated_current_tax_liability', 0.0))),
+            ("Book Tax Provision Recorded", float(tax_comp.get('book_tax_provision_recorded', 0.0))),
+            (f"Deferred Tax ({(tax_comp.get('deferred_tax') or {}).get('type', 'DTA/DTL')})", float((tax_comp.get('deferred_tax') or {}).get('amount', 0.0))),
+        ]
+        for label, amt in tax_rows:
+            ws_tax.append([label, amt])
+            r_idx = ws_tax.max_row
+            ws_tax.cell(row=r_idx, column=1).border = border
+            ws_tax.cell(row=r_idx, column=2).border = border
+            ws_tax.cell(row=r_idx, column=2).number_format = '₹#,##0.00;₹-#,##0.00;₹0.00'
+        autofit(ws_tax)
+
         buffer = io.BytesIO()
         wb.save(buffer)
         excel_bytes = buffer.getvalue()
@@ -2361,9 +2453,13 @@ class ReportExporterService:
         writer.writerow(["Balance Sheet Difference", rep_data['section_c'].get('balance_sheet_difference', '0.00'), rep_data['section_c'].get('balance_sheet_status', 'BALANCED')])
         writer.writerow(["Trial Balance Difference", rep_data['section_e']['trial_balance_difference'], rep_data['section_b'].get('trial_balance_status', 'BALANCED')])
         writer.writerow(["Bank Reconciliation Status", "", rep_data['section_b'].get('reconciliation_status', 'NOT_PERFORMED')])
-        doc_names = [f.lower() for f in engagement.documents.values_list('original_filename', flat=True)]
-        has_gstr1 = any('gstr-1' in n or 'gstr1' in n for n in doc_names)
-        rev_status = "VERIFIED (GSTR-1 outward returns verified)" if has_gstr1 else "UNVERIFIED (GSTR-1 / e-way bill evidence missing)"
+        rev_ev_gate = gate_res.get('gate_statuses', {}).get('procedure_evidence_gate', {}).get('revenue_cutoff_gstr1_eway', {})
+        has_rev_ev_csv = bool(rev_ev_gate.get('has_evidence', False))
+        rev_status = (
+            "VERIFIED (GSTR-1 / Sales Register & E-Way Bill verified)"
+            if has_rev_ev_csv
+            else "NOT VERIFIED (uploaded return status and auditor evidence sign-off unavailable)"
+        )
         writer.writerow(["Revenue Verification Status", "", rev_status])
         writer.writerow([])
 

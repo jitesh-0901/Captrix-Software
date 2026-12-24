@@ -106,6 +106,17 @@ class TestPhase7AcceptanceSuite:
         assert Decimal(tb_result["difference_amount"]) == Decimal(tb_exp["difference"])
         assert len(tb_result["accounts"]) == tb_exp["accounts_count"]
 
+        # Cross-check the same source TB against the machine-readable expected
+        # financial statement outputs, rather than only checking that it balances.
+        financial_exp = self.expected['financial_overview']
+        statements = TrialBalanceService.compile_financial_statements(tb_result['accounts'])
+        pnl = statements['profit_and_loss']
+        assert Decimal(str(pnl['revenue_from_operations'])) == Decimal(financial_exp['revenue_from_operations'])
+        assert Decimal(str(pnl['other_income'])) == Decimal(financial_exp['other_income'])
+        assert Decimal(str(pnl['total_revenue'])) == Decimal(financial_exp['total_revenue'])
+        assert Decimal(str(pnl['expenses']['total_expenses'])) == Decimal(financial_exp['total_expenses'])
+        assert Decimal(str(pnl['pbt'])) == Decimal(financial_exp['profit_before_tax'])
+
         # Step 3: Bank Reconciliation Statement (BRS) Execution
         bank_file_path = os.path.join(self.data_dir, 'bank_statement_fy24_25.csv')
         with open(bank_file_path, 'r', encoding='utf-8') as f:

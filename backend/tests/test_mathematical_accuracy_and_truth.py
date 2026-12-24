@@ -25,7 +25,7 @@ class TestMathematicalAccuracyAndTruth:
         Verify:
         1. Total Equity & Liabilities == Total Assets (Difference = 0.00)
         2. PBT = Total Revenue - Total Expenses
-        3. PAT = PBT - Tax Provision (25%)
+        3. PAT uses only tax expense explicitly mapped in the source Trial Balance.
         4. Reserves & Surplus = Opening Reserves + PAT
         """
         accounts = [
@@ -70,10 +70,9 @@ class TestMathematicalAccuracyAndTruth:
         assert Decimal(pnl['expenses']['total_expenses']) == Decimal('4500000.00')
         # PBT = 5,100,000 - 4,500,000 = 600,000
         assert Decimal(pnl['pbt']) == Decimal('600000.00')
-        # Tax provision = 25% of 600,000 = 150,000
-        assert Decimal(pnl['tax_provision']) == Decimal('150000.00')
-        # PAT = 600,000 - 150,000 = 450,000
-        assert Decimal(pnl['pat']) == Decimal('450000.00')
+        # No tax expense was supplied in the source Trial Balance; the engine must not guess one.
+        assert Decimal(pnl['tax_provision']) == Decimal('0.00')
+        assert Decimal(pnl['pat']) == Decimal('600000.00')
 
         # 2. Balance Sheet Verification
         bs = fin['balance_sheet']
@@ -115,6 +114,24 @@ class TestMathematicalAccuracyAndTruth:
         assert exc.amount_involved == Decimal('1234.50')
         assert "violates double-entry balancing rules" in exc.explanation
         print(f"\n[MATHEMATICAL TRUTH 2] Fail-Closed Truth Verified: Unbalanced input correctly rejected without fabrication (Diff: INR {res['difference_amount']})")
+
+    def test_zero_activity_balance_sheet_is_not_reported_as_balanced(self):
+        accounts = [
+            {'account_name': 'Bank', 'debit': '0.00', 'credit': '0.00', 'schedule_iii_group': ScheduleIIIGroup.CASH_EQUIVALENTS},
+            {'account_name': 'Capital', 'debit': '0.00', 'credit': '0.00', 'schedule_iii_group': ScheduleIIIGroup.SHARE_CAPITAL},
+        ]
+        result = TrialBalanceService.compile_financial_statements(accounts)
+        assert result['balance_sheet']['is_balanced'] is False
+        assert result['balance_sheet']['has_activity'] is False
+
+    def test_invalid_trial_balance_amount_is_not_silently_zeroed(self):
+        result = TrialBalanceService.calculate_trial_balance([
+            {'Account Name': 'Cash at Bank', 'Debit': 'not-an-amount', 'Credit': '0.00', 'schedule_iii_group': ScheduleIIIGroup.CASH_EQUIVALENTS},
+            {'Account Name': 'Share Capital', 'Debit': '0.00', 'Credit': '100.00', 'schedule_iii_group': ScheduleIIIGroup.SHARE_CAPITAL},
+        ])
+        assert result['status'] == 'INVALID_AMOUNT_DATA'
+        assert result['is_balanced'] is False
+        assert result['invalid_amount_rows'][0]['fields'] == ['Debit']
 
     def test_all_11_schedule_iii_statutory_ratios_exact_formulas(self):
         """
@@ -233,6 +250,7 @@ class TestMathematicalAccuracyAndTruth:
                 'invoice_no': 'INV-2024-001',
                 'date': '2025-02-15',
                 'vendor_name': 'ABC Tech Solutions',
+                'taxable_value': Decimal('100000.00'),
                 'itc_amount': Decimal('18000.00'),
             }
         ]
@@ -241,6 +259,8 @@ class TestMathematicalAccuracyAndTruth:
             {
                 'gstin': '27ABCDE1234F1Z5',
                 'invoice_no': 'INV-2024-001',
+                'date': '2025-02-15',
+                'taxable_value': Decimal('100000.00'),
                 'itc_amount': Decimal('18000.40'),  # 40 paise rounding difference (within statutory ₹1.00 tolerance)
             }
         ]

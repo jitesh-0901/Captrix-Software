@@ -42,6 +42,7 @@ class ScheduleIIIGroup(models.TextChoices):
     EMPLOYEE_BENEFITS = 'EMPLOYEE_BENEFITS', 'Employee Benefits Expense'
     FINANCE_COSTS = 'FINANCE_COSTS', 'Finance Costs'
     DEPRECIATION_AMORT = 'DEPRECIATION_AMORT', 'Depreciation and Amortization Expense'
+    TAX_EXPENSE = 'TAX_EXPENSE', 'Tax Expense'
     OTHER_EXPENSES = 'OTHER_EXPENSES', 'Other Expenses'
     UNCLASSIFIED = 'UNCLASSIFIED', 'Unclassified / Suspense Account'
 
@@ -65,6 +66,7 @@ class LedgerAccount(models.Model):
     coa = models.ForeignKey(ChartOfAccounts, on_delete=models.SET_NULL, null=True, blank=True, related_name='ledger_accounts')
     name = models.CharField(max_length=255)
     code = models.CharField(max_length=50, blank=True)
+    source_reference = models.CharField(max_length=255, blank=True)
     opening_balance = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal('0.00'))
     opening_balance_type = models.CharField(max_length=2, choices=[('Dr', 'Debit'), ('Cr', 'Credit')], default='Dr')
     closing_balance = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal('0.00'))

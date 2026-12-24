@@ -1,5 +1,6 @@
 from django.db import models
 from django.contrib.auth.models import User
+from django.core.validators import RegexValidator
 from decimal import Decimal
 
 class EntityType(models.TextChoices):
@@ -17,6 +18,20 @@ class BusinessTier(models.TextChoices):
 
 class Company(models.Model):
     name = models.CharField(max_length=255)
+    jurisdiction_code = models.CharField(
+        max_length=2, default='IN', db_index=True,
+        validators=[RegexValidator(r'^[A-Z]{2}$', 'Use a two-letter uppercase country code.')],
+        help_text='Legal/tax jurisdiction used to select supported statutory rule packs.',
+    )
+    functional_currency = models.CharField(
+        max_length=3, default='INR',
+        validators=[RegexValidator(r'^[A-Z]{3}$', 'Use a three-letter uppercase currency code.')],
+        help_text='Functional currency for this legal entity.',
+    )
+    created_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='created_companies', editable=False,
+    )
     cin = models.CharField(max_length=25, blank=True, help_text="Corporate Identification Number (e.g., U72200MH2018PTC123456)")
     pan = models.CharField(max_length=15, blank=True, help_text="Permanent Account Number (10 characters)")
     gstin = models.CharField(max_length=20, blank=True, help_text="Goods and Services Tax Identification Number (15 chars)")

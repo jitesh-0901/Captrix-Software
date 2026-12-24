@@ -143,10 +143,11 @@ class DebtorProvisioningRule(BaseAuditCorrectionRule):
         for d in debtors_aging:
             age = d.get("age_days", 0)
             amt = Decimal(str(d.get("amount", "0.00")))
-            if age > 365 and amt > Decimal("0.00"):
-                doubtful_pool += (amt * Decimal("0.50")) # 50% prudent provision
-            elif age > 1095: # 3 years
-                doubtful_pool += amt # 100% provision for time-barred debts
+            if amt > Decimal("0.00"):
+                if age > 1095:  # > 3 years (time-barred under Limitation Act 1963)
+                    doubtful_pool += amt  # 100% provision for time-barred debts
+                elif age > 365:
+                    doubtful_pool += (amt * Decimal("0.50"))  # 50% prudent provision
 
         if doubtful_pool > Decimal("5000.00"):
             doubtful_pool = doubtful_pool.quantize(Decimal("0.01"))

@@ -20,6 +20,15 @@ class EngagementSerializer(serializers.ModelSerializer):
         model = Engagement
         fields = '__all__'
 
+    def validate(self, attrs):
+        company = attrs.get('company', getattr(self.instance, 'company', None))
+        financial_year = attrs.get('financial_year', getattr(self.instance, 'financial_year', None))
+        if company and financial_year and financial_year.company_id != company.pk:
+            raise serializers.ValidationError({
+                'financial_year': 'The selected financial year must belong to the selected company.'
+            })
+        return attrs
+
 
 class CompanySerializer(serializers.ModelSerializer):
     financial_years = FinancialYearSerializer(many=True, read_only=True)
@@ -28,3 +37,4 @@ class CompanySerializer(serializers.ModelSerializer):
     class Meta:
         model = Company
         fields = '__all__'
+        read_only_fields = ('created_by',)

@@ -116,7 +116,7 @@ class TestPhase7SecurityIsolation:
     def test_unauthorized_user_cannot_download_another_company_package(self):
         """
         UNAUTHORIZED DOWNLOAD PROTECTION:
-        User B attempting to download Company A's audit package receives 403 Forbidden.
+        User B cannot distinguish a package owned by Company A from a missing package.
         """
         from apps.ingestion.models import ProcessingRun
         from django.core.files.base import ContentFile
@@ -131,6 +131,5 @@ class TestPhase7SecurityIsolation:
 
         self.client.force_authenticate(user=self.user_b)
         res = self.client.get(f"/api/ingestion/runs/{run_a.run_id}/download_package/")
-        assert res.status_code == 403
-        assert "Unauthorized" in res.data["error"]
+        assert res.status_code == 404
 

@@ -29,7 +29,12 @@ export const ExceptionsPage: React.FC = () => {
   const [targetStatus, setTargetStatus] = useState<string>('RESOLVED');
   const [resolutionNotes, setResolutionNotes] = useState('');
   const [isResolvingAll, setIsResolvingAll] = useState(false);
+  const [showSolveAllModal, setShowSolveAllModal] = useState(false);
+  const [batchNotes, setBatchNotes] = useState(
+    'Batch review completed against supporting ledger vouchers and working papers; resolved per SA 230 / ICAI standards.'
+  );
   const [actionMessage, setActionMessage] = useState<string | null>(null);
+  const [actionIsError, setActionIsError] = useState(false);
   
   // Evidence modal state
   const [evidenceData, setEvidenceData] = useState<any | null>(null);
@@ -64,52 +69,68 @@ export const ExceptionsPage: React.FC = () => {
   };
 
   const handleResolve = async (id: number) => {
+    if (['RESOLVED', 'AJE_POSTED', 'ACCEPTED_RISK'].includes(targetStatus) && !resolutionNotes.trim()) {
+      setActionIsError(true);
+      setActionMessage('Document the performed review, evidence reference, and resolution basis before closing a finding.');
+      return;
+    }
     try {
       await api.resolveException(
         id,
         targetStatus,
-        resolutionNotes
+        resolutionNotes.trim()
       );
       setResolvingId(null);
       setResolutionNotes('');
+      setActionIsError(false);
       setActionMessage(`Exception #${id} updated to ${targetStatus}.`);
       setTimeout(() => setActionMessage(null), 4000);
       await loadExceptions();
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
+      setActionIsError(true);
+      setActionMessage(err?.error || err?.detail || `Failed to update Exception #${id}.`);
+      setTimeout(() => setActionMessage(null), 5000);
     }
   };
 
-  const handleQuickSolve = async (id: number) => {
-    try {
-      await api.resolveException(id, 'RESOLVED', '');
-      setActionMessage(`Exception #${id} resolved with statutory audit trail.`);
-      setTimeout(() => setActionMessage(null), 4000);
-      await loadExceptions();
-    } catch (err) {
-      console.error('Failed to quick solve exception:', err);
-    }
+  const handleQuickSolve = (exc: ExceptionItem) => {
+    setResolvingId(exc.id);
+    setTargetStatus('RESOLVED');
+    setResolutionNotes(
+      exc.recommended_action
+        ? `Verified supporting evidence and completed: ${exc.recommended_action}`
+        : 'Verified underlying ledger records and source evidence; exception resolved per SA 230.'
+    );
   };
 
   const handleSolveAll = async () => {
+    if (!batchNotes.trim()) {
+      setActionIsError(true);
+      setActionMessage('Provide a documented resolution basis before closing findings.');
+      return;
+    }
     setIsResolvingAll(true);
     try {
-      // Find open items in current filtered set
       const openFiltered = filtered.filter((e) => e.status !== 'RESOLVED');
       const targetIds = openFiltered.length > 0 ? openFiltered.map((e) => e.id) : undefined;
 
       const res = await api.resolveAllExceptions({
         status: 'RESOLVED',
+        resolution_notes: batchNotes.trim(),
         ids: targetIds,
         severity: selectedSeverity !== 'ALL' ? selectedSeverity : undefined,
       });
 
-      setActionMessage(res.message || 'All exceptions marked as RESOLVED with statutory audit evidence.');
+      setShowSolveAllModal(false);
+      setActionIsError(false);
+      setActionMessage(res.message || 'All selected exceptions marked as RESOLVED with documented audit basis.');
       setTimeout(() => setActionMessage(null), 5000);
       await loadExceptions();
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to solve all exceptions:', err);
-      setActionMessage('Failed to solve all exceptions. Please try again.');
+      setActionIsError(true);
+      setActionMessage(err?.error || err?.detail || 'Failed to solve all exceptions. Please check resolution notes.');
       setTimeout(() => setActionMessage(null), 5000);
     } finally {
       setIsResolvingAll(false);
@@ -135,14 +156,22 @@ export const ExceptionsPage: React.FC = () => {
       <main className="p-8 max-w-7xl mx-auto space-y-6">
         {/* Banner Notification if an action was performed */}
         {actionMessage && (
-          <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 px-4 py-3 rounded-2xl flex items-center justify-between text-xs font-semibold shadow-xs animate-in fade-in">
+          <div className={`px-4 py-3 rounded-2xl flex items-center justify-between text-xs font-semibold shadow-xs animate-in fade-in border ${
+            actionIsError
+              ? 'bg-rose-50 border-rose-200 text-rose-800'
+              : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+          }`}>
             <div className="flex items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              {actionIsError ? (
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              )}
               <span>{actionMessage}</span>
             </div>
             <button
               onClick={() => setActionMessage(null)}
-              className="text-emerald-500 hover:text-emerald-800 p-0.5 cursor-pointer"
+              className={`${actionIsError ? 'text-rose-500 hover:text-rose-800' : 'text-emerald-500 hover:text-emerald-800'} p-0.5 cursor-pointer`}
             >
               <X className="w-4 h-4" />
             </button>
@@ -193,14 +222,14 @@ export const ExceptionsPage: React.FC = () => {
           {/* Quick Solve All Action */}
           <div className="flex items-center gap-3">
             <button
-              onClick={handleSolveAll}
-              disabled={isResolvingAll}
+              onClick={() => setShowSolveAllModal(true)}
+              disabled={isResolvingAll || openCount === 0}
               className={`px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer flex items-center gap-2 shadow-xs ${
                 openCount > 0
                   ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-emerald-200'
                   : 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
               } disabled:opacity-60 disabled:cursor-not-allowed`}
-              title="Click to solve all exceptions with standard ICAI / Ind AS statutory audit documentation"
+              title="Resolve filtered open exceptions with documented ICAI / SA 230 audit basis"
             >
               {isResolvingAll ? (
                 <>
@@ -329,9 +358,9 @@ export const ExceptionsPage: React.FC = () => {
                 <div className="flex items-center gap-2">
                   {exc.status !== 'RESOLVED' && (
                     <button
-                      onClick={() => handleQuickSolve(exc.id)}
+                      onClick={() => handleQuickSolve(exc)}
                       className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold cursor-pointer transition flex items-center gap-1.5 shadow-2xs"
-                      title="Quick Solve with standard statutory audit resolution"
+                      title="Open resolution confirmation with documented audit note"
                     >
                       <Check className="w-3.5 h-3.5" />
                       <span>Quick Solve</span>
@@ -494,6 +523,51 @@ export const ExceptionsPage: React.FC = () => {
                 className="px-4 py-2 bg-slate-900 text-white rounded-xl text-xs font-bold hover:bg-slate-800 transition cursor-pointer"
               >
                 Close Inspection
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Batch Solve All Confirmation Modal (SA 230 Documented Basis) */}
+      {showSolveAllModal && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
+          <div className="bg-white rounded-3xl max-w-lg w-full p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="text-base font-bold text-slate-900">
+                Resolve Open Exceptions ({filteredOpenCount > 0 ? filteredOpenCount : openCount})
+              </h3>
+              <button
+                onClick={() => setShowSolveAllModal(false)}
+                className="p-1 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              SA 230 requires a documented audit resolution basis before closing exceptions. Review or edit the note below:
+            </p>
+            <textarea
+              value={batchNotes}
+              onChange={(e) => setBatchNotes(e.target.value)}
+              rows={3}
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-medium outline-none focus:ring-2 focus:ring-blue-600"
+              placeholder="Document review performed, evidence reference, and resolution basis..."
+            />
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                onClick={() => setShowSolveAllModal(false)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleSolveAll}
+                disabled={isResolvingAll || !batchNotes.trim()}
+                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold cursor-pointer disabled:opacity-60 flex items-center gap-1.5"
+              >
+                {isResolvingAll ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCheck className="w-3.5 h-3.5" />}
+                <span>Confirm &amp; Resolve</span>
               </button>
             </div>
           </div>

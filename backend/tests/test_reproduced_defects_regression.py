@@ -184,3 +184,220 @@ def test_mandate_7_financial_ratios_handle_zero_denominators_and_formulas():
         assert 'category' in r
         assert 'status' in r
         assert r['status'] == 'AWAITING_DATA'
+
+
+def test_unicode_dashes_and_schedule_iii_current_account_classification():
+    """
+    Regression:
+    - Unicode em-dash/en-dash/minus placeholders must parse cleanly as 0.00.
+    - 'Other Current Assets', 'Other Current Liabilities', and 'Short-Term Borrowings'
+      must never misclassify due to the substring 'rent' inside 'current' or hyphens.
+    """
+    from apps.ingestion.parsers import parse_indian_amount
+
+    assert parse_indian_amount('—') == Decimal('0.00')
+    assert parse_indian_amount('–') == Decimal('0.00')
+    assert parse_indian_amount('−') == Decimal('0.00')
+
+    assert classify_schedule_iii('Other Current Assets') == ScheduleIIIGroup.OTHER_CURRENT_ASSETS
+    assert classify_schedule_iii('Other Current Liabilities') == ScheduleIIIGroup.OTHER_CURRENT_LIABILITIES
+    assert classify_schedule_iii('Short-Term Borrowings') == ScheduleIIIGroup.SHORT_TERM_BORROWINGS
+    assert classify_schedule_iii('Rent Expense') == ScheduleIIIGroup.OTHER_EXPENSES
+    assert extract_account_name({'Account': 'Share Capital', 'Debit (INR)': '—', 'Credit (INR)': '500000'}) == 'Share Capital'
+
+
+def test_multitable_pdf_prioritizes_trial_balance_over_summary_tables(tmp_path):
+    """
+    Regression: When Page 1 contains 2-column UNKNOWN summary tables and Page 2 contains
+    a 3-column Trial Balance ('Account | Debit (INR) | Credit (INR)'), _parse_pdf must
+    prioritize the TRIAL_BALANCE table instead of locking onto Page 1's UNKNOWN table.
+    """
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, PageBreak
+    from apps.ingestion.parsers import DocumentParserService
+
+    pdf_path = tmp_path / 'multi_table_tb.pdf'
+    doc = SimpleDocTemplate(str(pdf_path), pagesize=A4)
+
+    summary_table = Table([
+        ['Particulars', 'Amount (INR)'],
+        ['Revenue from Operations', '1,800,000'],
+        ['Profit Before Tax', '180,000'],
+    ])
+    summary_table.setStyle(TableStyle([('GRID', (0, 0), (-1, -1), 0.5, colors.black)]))
+
+    tb_table = Table([
+        ['Account', 'Debit (INR)', 'Credit (INR)'],
+        ['Share Capital', '—', '500,000'],
+        ['Cash & Bank', '500,000', '—'],
+    ])
+    tb_table.setStyle(TableStyle([('GRID', (0, 0), (-1, -1), 0.5, colors.black)]))
+
+    doc.build([summary_table, PageBreak(), tb_table])
+
+    parsed = DocumentParserService.parse_file(str(pdf_path), 'multi_table_tb.pdf')
+    assert parsed['doc_type'] == 'TRIAL_BALANCE'
+    assert len(parsed['records']) == 2
+    assert parsed['records'][0]['raw']['Particulars'] == 'Share Capital'
+    assert parsed['records'][0]['raw']['Credit (INR)'] == '500,000'
+    assert parsed['records'][1]['raw']['Particulars'] == 'Cash & Bank'
+    assert parsed['records'][1]['raw']['Debit (INR)'] == '500,000'
+
+
+@pytest.mark.django_db
+def test_far_input_quality_issues_grouped_once_per_asset():
+    """
+    Regression: Missing optional FAR parameters (useful life, residual %, method, framework)
+    for a single asset should raise ONE consolidated RULE_FAR_INPUT_INCOMPLETE exception per asset,
+    not 4 duplicate ExceptionItem rows with identical titles.
+    """
+    from datetime import date
+    from apps.companies.models import Company, FinancialYear, Engagement
+    from apps.audit.models import ExceptionItem
+    from apps.audit.far_depreciation import FixedAssetAuditEngine
+
+    comp = Company.objects.create(name="FAR Grouping Test Pvt Ltd", pan="AAACG1111K")
+    fy = FinancialYear.objects.create(company=comp, label="FY 2025-26", start_date=date(2025, 4, 1), end_date=date(2026, 3, 31))
+    eng = Engagement.objects.create(company=comp, financial_year=fy, title="FAR Grouping Audit")
+
+    FixedAssetAuditEngine.import_and_validate_far(eng, [{
+        'asset_id': 'TB-FA-1005',
+        'asset_name': 'Laptops',
+        'category': 'COMPUTERS & SERVERS',
+        'cost': '500000.00',
+        'acquisition_date': '2025-04-01',
+        'put_to_use_date': '2025-04-01',
+    }])
+
+    incomp = ExceptionItem.objects.filter(engagement=eng, rule_code='RULE_FAR_INPUT_INCOMPLETE')
+    assert incomp.count() == 1
+    assert 'Useful life' in incomp.first().explanation
+    assert 'Residual value' in incomp.first().explanation
+
+
+@pytest.mark.django_db
+def test_employee_benefit_consumables_classification_msme_and_posted_aje_direction():
+    """
+    Regression covering 4 critical accounting/reporting defects:
+    1. 'Employee Benefit Expenses' must map to EMPLOYEE_BENEFITS (never OTHER_EXPENSES).
+    2. 'Power, Consumables & Factory Expenses' must map to OTHER_EXPENSES (never INVENTORIES).
+    3. Account code '200200' named 'Reserves and Surplus' must NEVER leak into MSME trade payables.
+    4. Overstated book depreciation must draft AJE-01 as Dr Accumulated Dep / Cr Dep Expense
+       with positive pnl_impact, and posting it must adjust P&L & Balance Sheet consistently.
+    """
+    from datetime import date
+    from apps.companies.models import Company, FinancialYear, Engagement
+    from apps.audit.far_depreciation import FixedAssetAuditEngine
+    from apps.reporting.models import ProposedAdjustment, AdjustmentStatus
+    from apps.reporting.report_builder import ConsolidatedAuditReportBuilder
+    from apps.reporting.exporters import ReportExporterService
+
+    assert classify_schedule_iii('Employee Benefit Expenses') == ScheduleIIIGroup.EMPLOYEE_BENEFITS
+    assert classify_schedule_iii('Power, Consumables & Factory Expenses') == ScheduleIIIGroup.OTHER_EXPENSES
+
+    comp = Company.objects.create(name="Accounting Accuracy Pvt Ltd", pan="AAACA1234K")
+    fy = FinancialYear.objects.create(company=comp, label="FY 2025-26", start_date=date(2025, 4, 1), end_date=date(2026, 3, 31))
+    eng = Engagement.objects.create(company=comp, financial_year=fy, title="Accuracy Audit")
+
+    tb_rows = [
+        {'account_code': '100100', 'account_name': 'HDFC Bank', 'debit': '2000000.00', 'credit': '0.00'},
+        {'account_code': '100500', 'account_name': 'Plant & Machinery', 'debit': '1000000.00', 'credit': '0.00'},
+        {'account_code': '200100', 'account_name': 'Share Capital', 'debit': '0.00', 'credit': '1000000.00'},
+        {'account_code': '200200', 'account_name': 'Reserves and Surplus', 'debit': '0.00', 'credit': '1500000.00'},
+        {'account_code': '200500', 'account_name': 'Trade Payables', 'debit': '0.00', 'credit': '500000.00'},
+        {'account_code': '300100', 'account_name': 'Domestic Sales', 'debit': '0.00', 'credit': '5000000.00'},
+        {'account_code': '400100', 'account_name': 'Employee Benefit Expenses', 'debit': '2000000.00', 'credit': '0.00'},
+        {'account_code': '400200', 'account_name': 'Depreciation Expense', 'debit': '200000.00', 'credit': '0.00'},
+        {'account_code': '400300', 'account_name': 'Power, Consumables & Factory Expenses', 'debit': '2800000.00', 'credit': '0.00'},
+    ]
+    TrialBalanceService.calculate_trial_balance(tb_rows, as_of_date=fy.end_date, engagement=eng)
+
+    # Book dep 200,000 vs Schedule II dep (1,000,000 * 0.95) / 10 = 95,000 -> variance 105,000 reversal
+    far_res = FixedAssetAuditEngine.import_and_validate_far(eng, [{
+        'asset_id': 'FA-ACC-1',
+        'asset_name': 'Lathe',
+        'category': 'PLANT & MACHINERY',
+        'cost': '1000000.00',
+        'acquisition_date': '2025-04-01',
+        'put_to_use_date': '2025-04-01',
+        'useful_life_years': '10',
+        'residual_pct': '5',
+        'depreciation_method': 'SLM',
+        'depreciation_framework': 'Companies Act 2013 Schedule II',
+    }])
+    assert Decimal(far_res['recalculated_schedule_ii_depreciation']) == Decimal('95000.00')
+
+    aje = ProposedAdjustment.objects.filter(engagement=eng, adjustment_number='AJE-01').first()
+    assert aje is not None
+    assert aje.pnl_impact == Decimal('105000.00')
+    assert aje.journal_entries[0]['account'] == 'Accumulated Depreciation (PPE)'
+    assert Decimal(aje.journal_entries[0]['debit']) == Decimal('105000.00')
+
+    # Post AJE-01 and verify adjusted statements & non-phantom Excel/CSV export
+    aje.status = AdjustmentStatus.POSTED
+    aje.is_posted = True
+    aje.save()
+
+    rep = ConsolidatedAuditReportBuilder.build_report(eng)
+    assert Decimal(rep['section_g']['tb_msme_trade_payables']) == Decimal('0.00')
+    assert Decimal(rep['section_c']['total_expenses']) == Decimal('4895000.00')
+    assert Decimal(rep['section_c']['net_profit_loss']) == Decimal('105000.00')
+    assert rep['section_c']['balance_sheet_balanced'] is True
+
+    import io, openpyxl
+    xl_bytes = ReportExporterService.export_consolidated_excel(eng)
+    wb = openpyxl.load_workbook(io.BytesIO(xl_bytes), data_only=True)
+    ws_pl = wb['Profit and Loss']
+    pl_vals = [ws_pl.cell(row=r, column=3).value for r in range(1, ws_pl.max_row + 1)]
+    assert 2150659.81 not in pl_vals
+    assert 1308276.17 not in pl_vals
+    assert 2000000.0 in pl_vals  # Employee Benefit Expenses
+    assert 2800000.0 in pl_vals  # Other Expenses (Power, Consumables & Factory Expenses)
+
+
+@pytest.mark.django_db
+def test_ratios_engine_subtracts_tax_expense_for_pat_and_closing_equity():
+    """
+    Regression: Net Profit Margin and Debt to Equity Ratio must compute Profit After Tax (PAT)
+    and closing equity net of TAX_EXPENSE, not Profit Before Tax (PBT).
+    """
+    from datetime import date
+    from apps.companies.models import Company, FinancialYear, Engagement
+    from apps.audit.services import FinancialRatiosEngine
+
+    comp = Company.objects.create(name="BlueOrbit Tax Ratio Check Pvt Ltd", pan="AAACB1234K")
+    fy = FinancialYear.objects.create(company=comp, label="FY 2025-26", start_date=date(2025, 4, 1), end_date=date(2026, 3, 31))
+    eng = Engagement.objects.create(company=comp, financial_year=fy, title="Ratio Tax Audit")
+
+    tb_rows = [
+        {'account_code': '1001', 'account_name': 'Cash and Cash Equivalents', 'schedule_iii_group': ScheduleIIIGroup.CASH_EQUIVALENTS, 'debit': '180000', 'credit': '0'},
+        {'account_code': '1002', 'account_name': 'Trade Receivables', 'schedule_iii_group': ScheduleIIIGroup.TRADE_RECEIVABLES, 'debit': '210000', 'credit': '0'},
+        {'account_code': '1003', 'account_name': 'Inventory', 'schedule_iii_group': ScheduleIIIGroup.INVENTORIES, 'debit': '140000', 'credit': '0'},
+        {'account_code': '1004', 'account_name': 'Other Current Assets', 'schedule_iii_group': ScheduleIIIGroup.OTHER_CURRENT_ASSETS, 'debit': '70000', 'credit': '0'},
+        {'account_code': '1005', 'account_name': 'Property, Plant and Equipment', 'schedule_iii_group': ScheduleIIIGroup.PPE, 'debit': '650000', 'credit': '0'},
+        {'account_code': '1006', 'account_name': 'Cost of Goods Sold', 'schedule_iii_group': ScheduleIIIGroup.COST_OF_MATERIALS, 'debit': '720000', 'credit': '0'},
+        {'account_code': '1007', 'account_name': 'Employee and Administrative Expenses', 'schedule_iii_group': ScheduleIIIGroup.OTHER_EXPENSES, 'debit': '260000', 'credit': '0'},
+        {'account_code': '1008', 'account_name': 'Depreciation and Amortisation', 'schedule_iii_group': ScheduleIIIGroup.DEPRECIATION_AMORT, 'debit': '50000', 'credit': '0'},
+        {'account_code': '1009', 'account_name': 'Finance Costs', 'schedule_iii_group': ScheduleIIIGroup.FINANCE_COSTS, 'debit': '30000', 'credit': '0'},
+        {'account_code': '1010', 'account_name': 'Income Tax Expense', 'schedule_iii_group': ScheduleIIIGroup.TAX_EXPENSE, 'debit': '38000', 'credit': '0'},
+        {'account_code': '1011', 'account_name': 'Trade Payables', 'schedule_iii_group': ScheduleIIIGroup.TRADE_PAYABLES, 'debit': '0', 'credit': '120000'},
+        {'account_code': '1012', 'account_name': 'Short-Term Borrowings', 'schedule_iii_group': ScheduleIIIGroup.SHORT_TERM_BORROWINGS, 'debit': '0', 'credit': '100000'},
+        {'account_code': '1013', 'account_name': 'Other Current Liabilities', 'schedule_iii_group': ScheduleIIIGroup.OTHER_CURRENT_LIABILITIES, 'debit': '0', 'credit': '80000'},
+        {'account_code': '1014', 'account_name': 'Long-Term Borrowings', 'schedule_iii_group': ScheduleIIIGroup.LONG_TERM_BORROWINGS, 'debit': '0', 'credit': '250000'},
+        {'account_code': '1015', 'account_name': 'Share Capital and Opening Reserves', 'schedule_iii_group': ScheduleIIIGroup.SHARE_CAPITAL, 'debit': '0', 'credit': '548000'},
+        {'account_code': '1016', 'account_name': 'Revenue from Operations', 'schedule_iii_group': ScheduleIIIGroup.REVENUE_OPERATIONS, 'debit': '0', 'credit': '1250000'},
+    ]
+    TrialBalanceService.calculate_trial_balance(tb_rows, as_of_date=fy.end_date, engagement=eng)
+
+    ratio_map = {r['name']: r for r in FinancialRatiosEngine.compute_ratios(eng)}
+    # PAT = 1,250,000 - (720,000 + 260,000 + 50,000 + 30,000) - 38,000 = 152,000 -> 12.16%
+    assert ratio_map['Net Profit Margin']['value'] == 12.16
+    assert Decimal(ratio_map['Net Profit Margin']['numerator_value']) == Decimal('152000.00')
+    # Closing Equity = 548,000 + 152,000 = 700,000; Total Debt = 350,000 -> 0.50x
+    assert ratio_map['Debt to Equity Ratio']['value'] == 0.5
+    assert Decimal(ratio_map['Debt to Equity Ratio']['denominator_value']) == Decimal('700000.00')
+
+
+
+

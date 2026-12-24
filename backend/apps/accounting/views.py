@@ -6,8 +6,9 @@ from .serializers import ChartOfAccountsSerializer, LedgerAccountSerializer, Tra
 from .services import TrialBalanceService, GeneralLedgerScrutinyService
 from apps.companies.models import Engagement
 from decimal import Decimal
+from apps.core.security import TenantScopedModelViewSet, accessible_engagements, require_roles
 
-class ChartOfAccountsViewSet(viewsets.ModelViewSet):
+class ChartOfAccountsViewSet(TenantScopedModelViewSet):
     queryset = ChartOfAccounts.objects.all()
     serializer_class = ChartOfAccountsSerializer
 
@@ -18,7 +19,7 @@ class ChartOfAccountsViewSet(viewsets.ModelViewSet):
             qs = qs.filter(company_id=company_id)
         return qs
 
-class LedgerAccountViewSet(viewsets.ModelViewSet):
+class LedgerAccountViewSet(TenantScopedModelViewSet):
     queryset = LedgerAccount.objects.all().select_related('coa', 'company')
     serializer_class = LedgerAccountSerializer
 
@@ -55,6 +56,7 @@ class LedgerAccountViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def approve_mapping(self, request, pk=None):
         """Auditor review and explicit approval of Schedule III presentation grouping"""
+        require_roles(request.user, {'ADMIN', 'PARTNER', 'MANAGER', 'SENIOR_AUDITOR', 'REVIEWER'})
         account = self.get_object()
         sch_group = request.data.get('schedule_iii_group')
         sch_div = request.data.get('schedule_iii_division', 'DIVISION_I')
@@ -78,6 +80,7 @@ class LedgerAccountViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['post'])
     def batch_map(self, request):
         """Batch review and mapping of accounts to Schedule III groups"""
+        require_roles(request.user, {'ADMIN', 'PARTNER', 'MANAGER', 'SENIOR_AUDITOR', 'REVIEWER'})
         mappings = request.data.get('mappings', [])
         updated_count = 0
         for m in mappings:
@@ -102,7 +105,8 @@ class LedgerAccountViewSet(viewsets.ModelViewSet):
     def adjusted_balances(self, request):
         """Side-by-side presentation of original balances vs adjusted balances with AJE layer"""
         engagement_id = request.query_params.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement_qs = accessible_engagements(request.user)
+        engagement = engagement_qs.filter(id=engagement_id).first() if engagement_id else engagement_qs.first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -162,7 +166,7 @@ class LedgerAccountViewSet(viewsets.ModelViewSet):
         })
 
 
-class TransactionViewSet(viewsets.ModelViewSet):
+class TransactionViewSet(TenantScopedModelViewSet):
     queryset = Transaction.objects.all().select_related('ledger_account', 'engagement')
     serializer_class = TransactionSerializer
 
@@ -251,7 +255,7 @@ class TransactionViewSet(viewsets.ModelViewSet):
             } if extracted_rec else None
         })
 
-class TrialBalanceViewSet(viewsets.ModelViewSet):
+class TrialBalanceViewSet(TenantScopedModelViewSet):
     queryset = TrialBalanceSnapshot.objects.all().select_related('engagement')
     serializer_class = TrialBalanceSnapshotSerializer
 
@@ -267,7 +271,7 @@ class TrialBalanceViewSet(viewsets.ModelViewSet):
         """Verifies an uploaded set of trial balance accounts"""
         rows = request.data.get('rows', [])
         engagement_id = request.data.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else None
+        engagement = accessible_engagements(request.user).filter(id=engagement_id).first() if engagement_id else None
 
         result = TrialBalanceService.calculate_trial_balance(rows, engagement=engagement)
         return Response(result)
@@ -276,7 +280,8 @@ class TrialBalanceViewSet(viewsets.ModelViewSet):
     def movements(self, request):
         """Returns account movement and roll-forward analysis"""
         engagement_id = request.query_params.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement_qs = accessible_engagements(request.user)
+        engagement = engagement_qs.filter(id=engagement_id).first() if engagement_id else engagement_qs.first()
         if not engagement:
             return Response([], status=status.HTTP_200_OK)
 

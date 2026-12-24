@@ -1,0 +1,67 @@
+services:
+  captrix-api:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    env_file:
+      - .env.production
+    environment:
+      DEBUG: "False"
+      CAPTRIX_TRUST_PROXY_SSL_HEADER: "True"
+      CAPTRIX_MEDIA_ROOT: /srv/captrix/media
+      STATIC_ROOT: /srv/captrix/staticfiles
+    volumes:
+      - type: bind
+        source: ${CAPTRIX_MEDIA_HOST_PATH:?Set CAPTRIX_MEDIA_HOST_PATH to a verified encrypted host mount}
+        target: /srv/captrix/media
+      - captrix_static:/srv/captrix/staticfiles
+    expose:
+      - "8000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+
+  captrix-web:
+    build:
+      context: ./frontend
+    restart: unless-stopped
+    depends_on:
+      - captrix-api
+    ports:
+      - "127.0.0.1:${CAPTRIX_HTTP_PORT:-8080}:8080"
+    volumes:
+      - captrix_static:/srv/captrix/staticfiles:ro
+    security_opt:
+      - no-new-privileges:true
+
+  captrix-release:
+    build:
+      context: ./backend
+    profiles: ["release"]
+    env_file:
+      - .env.production
+    environment:
+      DEBUG: "False"
+      CAPTRIX_TRUST_PROXY_SSL_HEADER: "True"
+      CAPTRIX_MEDIA_ROOT: /srv/captrix/media
+      STATIC_ROOT: /srv/captrix/staticfiles
+    command: ["sh", "-c", "python manage.py migrate --noinput && python manage.py collectstatic --noinput"]
+    volumes:
+      - type: bind
+        source: ${CAPTRIX_MEDIA_HOST_PATH:?Set CAPTRIX_MEDIA_HOST_PATH to a verified encrypted host mount}
+        target: /srv/captrix/media
+      - captrix_static:/srv/captrix/staticfiles
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+
+volumes:
+  captrix_static:

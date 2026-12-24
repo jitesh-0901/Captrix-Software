@@ -172,11 +172,26 @@ export const ProcessingStatusPage: React.FC = () => {
       {/* Top Header */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-6 border-b border-slate-200">
         <div>
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 flex-wrap">
             <span className="text-xs font-semibold px-2.5 py-1 rounded-md bg-blue-50 text-blue-700 border border-blue-200 uppercase tracking-wider">
               Autonomous Orchestrator
             </span>
             <span className="text-slate-500 text-xs font-mono">{run.run_id}</span>
+            {(run.summary_metrics?.business_tier || run.summary_metrics?.auto_detected_business_tier) && (() => {
+              const activeTier = run.summary_metrics?.business_tier || run.summary_metrics?.auto_detected_business_tier;
+              const tierLabels: Record<string, string> = {
+                TIER_1_SMALL: 'Tier 1 · Small',
+                TIER_2_SME: 'Tier 2 · SME / LLP',
+                TIER_3_MID: 'Tier 3 · Mid-Market',
+                TIER_4_ENTERPRISE: 'Tier 4 · Enterprise',
+              };
+              const modeLabel = run.summary_metrics?.scale_detection_mode === 'MANUAL' ? 'Manual' : 'Auto-Detected';
+              return (
+                <span className="text-xs font-semibold px-2.5 py-1 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200">
+                  {tierLabels[activeTier] || activeTier} ({modeLabel})
+                </span>
+              );
+            })()}
           </div>
           <h1 className="text-2xl lg:text-3xl font-extrabold text-slate-900 tracking-tight mt-1">
             {run.company_name || 'Enterprise Client'} Audit Run
@@ -303,13 +318,13 @@ export const ProcessingStatusPage: React.FC = () => {
       {/* Audit Evidence Completeness & Scope Limitations (SA 705) */}
       {(() => {
         const completeness = run.summary_metrics?.audit_completeness || {
-          completeness_percent: run.documents?.length ? Math.min(100, Math.round((run.documents.length / 5) * 100)) : 0,
+          completeness_percent: 0,
           received_documents: (run.documents || []).map((d) => ({
             type: d.document_type || 'DOCUMENT',
             title: d.original_filename,
-            status: 'VERIFIED',
+            status: 'AVAILABLE_FOR_REVIEW',
             count: 1,
-            scope: 'Source accounting record ingested with SHA-256 integrity'
+            scope: 'Uploaded and hashed; substantive evidence review is pending'
           })),
           missing_documents: [],
           scope_limitations: [],
@@ -325,16 +340,16 @@ export const ProcessingStatusPage: React.FC = () => {
               <div>
                 <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
                   <ShieldAlert className="w-5 h-5 text-indigo-600" />
-                  <span>Audit Evidence Completeness & Scope Limitation Analysis (SA 705)</span>
+                  <span>Document Coverage & Scope Limitations (SA 705)</span>
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Automated verification of client records against mandatory statutory procedures (ICAI Standards on Auditing)
+                  Document presence and extraction status only; this does not represent audit evidence verification
                 </p>
               </div>
               <div className="flex items-center gap-4 shrink-0">
                 <div className="text-right">
                   <div className="text-xs font-semibold text-slate-600">
-                    Audit Completeness:{' '}
+                    Document Coverage:{' '}
                     <span className={`font-bold ${completeness.completeness_percent === 100 ? 'text-emerald-600' : 'text-blue-600'}`}>
                       {completeness.completeness_percent}%
                     </span>
@@ -361,7 +376,7 @@ export const ProcessingStatusPage: React.FC = () => {
               {/* Ingested & Hashed Records */}
               <div>
                 <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-2 flex items-center justify-between">
-                  <span>Verified Source Documents Ingested</span>
+                  <span>Uploaded Source Documents</span>
                   <span className="text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded text-[10px] font-semibold">
                     {completeness.received_documents?.length || 0} Files Hashed
                   </span>
@@ -369,7 +384,7 @@ export const ProcessingStatusPage: React.FC = () => {
                 <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
                   {(completeness.received_documents || []).length === 0 ? (
                     <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-400 italic">
-                      No documents verified yet.
+                      No source documents uploaded yet.
                     </div>
                   ) : (
                     completeness.received_documents.map((doc: any, idx: number) => (
@@ -650,7 +665,7 @@ export const ProcessingStatusPage: React.FC = () => {
               <span>Generated Audit Deliverables</span>
             </h3>
             <p className="text-xs text-slate-500 mb-4">
-              All final reports and schedules are produced directly from verified original client records.
+              Generated schedules use extracted client records. Reports remain drafts until integrity gates and independent evidence review pass.
             </p>
 
             <div className="space-y-2">
@@ -697,7 +712,7 @@ export const ProcessingStatusPage: React.FC = () => {
             </h2>
           </div>
           <p className="text-xs text-slate-500 mt-0.5">
-            Zero synthetic balancing plugs or artificial numbers. Every assertion is verified using deterministic accounting logic and statutory guidelines.
+            Calculations use deterministic rules. This does not verify source evidence, population completeness, or legal applicability.
           </p>
         </div>
 

@@ -326,7 +326,7 @@ class FinancialDataValidationService:
                             "Review transactions in this ledger and map to appropriate Schedule III Division I head. "
                             "Clear suspense balance prior to issuing final audit report."
                         ),
-                        source_reference=f"Ledger_{l.code or l.name}"
+                        source_reference=l.source_reference or f"Ledger_{l.code or l.name}"
                     )
 
         return unmapped
@@ -377,7 +377,7 @@ class FinancialDataValidationService:
                         f"which differs from reported closing balance ₹{l.closing_balance:,.2f}. Discrepancy = ₹{diff:,.2f}."
                     ),
                     recommended_action="Verify opening balance carryover from prior year signed financial statements or check for unposted vouchers.",
-                    source_reference=f"Ledger_{l.name}"
+                    source_reference=l.source_reference or f"Ledger_{l.name}"
                 )
 
         return discrepancies
@@ -446,7 +446,7 @@ class FinancialDataValidationService:
                     ),
                     recommended_action="Inspect whether this represents an unclassified bank overdraft, advance to vendor, or incorrect sign convention.",
                     resolution_notes="Audited as supplier advance / debit note. Reclassified to Other Current Assets per Schedule III." if is_adv_to_supplier else "",
-                    source_reference=f"Ledger_{l.name}"
+                    source_reference=l.source_reference or f"Ledger_{l.name}"
                 )
 
         return abnormal

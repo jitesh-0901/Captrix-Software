@@ -1,6 +1,8 @@
 export interface Company {
   id: number;
   name: string;
+  jurisdiction_code: string;
+  functional_currency: string;
   cin: string;
   pan: string;
   gstin: string;
@@ -43,7 +45,7 @@ export interface DocumentRecord {
   file_hash: string;
   file_size_bytes: number;
   document_type: string;
-  status: 'UPLOADED' | 'PROCESSING' | 'VERIFIED' | 'REVIEW_REQUIRED' | 'FAILED';
+  status: 'UPLOADED' | 'PROCESSING' | 'INGESTED' | 'VERIFIED' | 'REVIEW_REQUIRED' | 'FAILED';
   extracted_summary: {
     total_rows?: number;
     valid_rows?: number;
@@ -102,6 +104,7 @@ export interface TrialBalanceSnapshot {
 
 export interface ReconciliationRun {
   id: number;
+  engagement?: number;
   recon_type: string;
   status: string;
   as_of_date: string;

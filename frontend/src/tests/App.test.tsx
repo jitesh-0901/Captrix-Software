@@ -7,10 +7,12 @@ describe('Captrix AI Frontend Application', () => {
   beforeEach(() => {
     vi.stubGlobal(
       'fetch',
-      vi.fn().mockImplementation(() =>
+      vi.fn().mockImplementation((input: RequestInfo | URL) =>
         Promise.resolve({
           ok: true,
-          json: () => Promise.resolve([]),
+          json: () => Promise.resolve(String(input).includes('/core/me/')
+            ? { id: 1, username: 'reviewer', role: 'Statutory Auditor', firm_name: 'Audit Firm' }
+            : []),
         })
       )
     );
@@ -21,25 +23,25 @@ describe('Captrix AI Frontend Application', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders Captrix branding in sidebar', () => {
+  it('renders Captrix branding in sidebar', async () => {
     render(<App />);
-    const brandElements = screen.getAllByText('Captrix');
+    const brandElements = await screen.findAllByText('Captrix');
     expect(brandElements.length).toBeGreaterThan(0);
     expect(brandElements[0]).toBeDefined();
   }, 15000);
 
-  it('renders primary navigation items in sidebar', () => {
+  it('renders primary navigation items in sidebar', async () => {
     render(<App />);
-    expect(screen.getAllByText('Dashboard').length).toBeGreaterThan(0);
+    expect((await screen.findAllByText('Dashboard')).length).toBeGreaterThan(0);
     expect(screen.getAllByText('Upload & Analyze').length).toBeGreaterThan(0);
     expect(screen.getAllByText('CA Auditor Suite').length).toBeGreaterThan(0);
     expect(screen.getAllByText('Reconciliation').length).toBeGreaterThan(0);
     expect(screen.getAllByText('Final Audit File').length).toBeGreaterThan(0);
   }, 15000);
 
-  it('renders bottom user profile card', () => {
+  it('renders bottom user profile card', async () => {
     render(<App />);
-    const nameElements = screen.getAllByText(/Audit Partner|Firm/i);
+    const nameElements = await screen.findAllByText(/Audit Partner|Firm/i);
     expect(nameElements.length).toBeGreaterThan(0);
     expect(nameElements[0]).toBeDefined();
 

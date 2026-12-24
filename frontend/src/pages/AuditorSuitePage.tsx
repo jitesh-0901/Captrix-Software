@@ -42,10 +42,11 @@ import {
 
 export const AuditorSuitePage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
-  const getInitialTab = (raw: string | null): 'procedures' | 'workflows' | 'statutory' | 'caro' | 'aging' | 'assets' | 'forensic' | 'completion' => {
+  const getInitialTab = (raw: string | null): 'procedures' | 'workflows' | 'statutory' | 'caro' | 'aging' | 'assets' | 'forensic' | 'advanced' | 'completion' => {
     if (raw === 'caro' || raw === 'caro-2020') return 'caro';
     if (raw === 'statutory' || raw === 'form-3cd') return 'statutory';
     if (raw === 'forensic' || raw === 'gl-scrutiny') return 'forensic';
+    if (raw === 'advanced' || raw === 'cash-flow' || raw === 'tax') return 'advanced';
     if (raw === 'procedures' || raw === 'schedule-iii') return 'procedures';
     if (raw === 'aging' || raw === 'subledger' || raw === 'msme') return 'aging';
     if (raw === 'assets' || raw === 'fixed-assets') return 'assets';
@@ -54,7 +55,7 @@ export const AuditorSuitePage: React.FC = () => {
   };
 
   const activeTab = getInitialTab(searchParams.get('tab'));
-  const setActiveTab = (tab: 'procedures' | 'workflows' | 'statutory' | 'caro' | 'aging' | 'assets' | 'forensic' | 'completion') => {
+  const setActiveTab = (tab: 'procedures' | 'workflows' | 'statutory' | 'caro' | 'aging' | 'assets' | 'forensic' | 'advanced' | 'completion') => {
     setSearchParams({ tab });
   };
 
@@ -83,13 +84,16 @@ export const AuditorSuitePage: React.FC = () => {
   const [forensicData, setForensicData] = useState<any>(null);
   const [statutoryClauses, setStatutoryClauses] = useState<StatutoryClauseAuditRecord[]>([]);
   const [applicability, setApplicability] = useState<any>(null);
+  const [advancedData, setAdvancedData] = useState<any>(null);
 
-  // SA 320 Materiality state
-  const [benchmarkAmount, setBenchmarkAmount] = useState('13000000.00'); // PBT: 1.30 Crore
-  const [benchmarkPct, setBenchmarkPct] = useState('5.0');
-  const [overallMat, setOverallMat] = useState(650000);
-  const [perfMat, setPerfMat] = useState(487500);
-  const [trivialThreshold, setTrivialThreshold] = useState(32500);
+  // SA 320 Materiality state (synced from active engagement)
+  const [materialityBenchmark, setMaterialityBenchmark] = useState('PBT');
+  const [benchmarkAmount, setBenchmarkAmount] = useState('0.00');
+  const [benchmarkPct, setBenchmarkPct] = useState('5.00');
+  const [overallMat, setOverallMat] = useState(500000);
+  const [perfMat, setPerfMat] = useState(375000);
+  const [trivialThreshold, setTrivialThreshold] = useState(25000);
+  const [isSavingMateriality, setIsSavingMateriality] = useState(false);
 
   const calculateMateriality = (amtStr: string, pctStr: string) => {
     const amt = parseFloat(amtStr) || 0;
@@ -100,20 +104,56 @@ export const AuditorSuitePage: React.FC = () => {
     setTrivialThreshold(overall * 0.05);
   };
 
+  const handleSaveMateriality = async () => {
+    if (!activeEngagementId) return;
+    setIsSavingMateriality(true);
+    try {
+      const res = await api.calculateMateriality(activeEngagementId, {
+        benchmark: materialityBenchmark,
+        benchmark_amount: benchmarkAmount || '0.00',
+        percentage: benchmarkPct || '5.00',
+      });
+      setOverallMat(Number(res.overall_materiality) || 0);
+      setPerfMat(Number(res.performance_materiality) || 0);
+      setTrivialThreshold(Number(res.clearly_trivial_threshold) || 0);
+      setSuccessMsg(`Saved SA 320 materiality (₹${Number(res.overall_materiality || 0).toLocaleString('en-IN')}) to engagement.`);
+      setTimeout(() => setSuccessMsg(null), 4000);
+    } catch (err: any) {
+      alert(err?.message || 'Failed to save materiality benchmark.');
+    } finally {
+      setIsSavingMateriality(false);
+    }
+  };
+
   const loadData = useCallback(async (targetId?: number) => {
     setIsLoading(true);
     try {
       let resolvedId = targetId ?? activeEngagementId;
-      if (!resolvedId) {
+      let loadedEngagements = engagements;
+      if (!resolvedId || loadedEngagements.length === 0) {
         const engs = await api.getEngagements().catch(() => []);
-        setEngagements(engs || []);
-        if (engs && engs.length > 0) {
-          resolvedId = engs[0].id;
+        loadedEngagements = engs || [];
+        setEngagements(loadedEngagements);
+        if (!resolvedId && loadedEngagements.length > 0) {
+          resolvedId = loadedEngagements[0].id;
           setActiveEngagementId(resolvedId);
         }
       }
+      const selectedEng = loadedEngagements.find((e) => e.id === resolvedId);
+      if (selectedEng) {
+        const ov = Number(selectedEng.overall_materiality || 500000);
+        const pct = Number(selectedEng.benchmark_percentage || 5);
+        setMaterialityBenchmark(selectedEng.materiality_benchmark || 'PBT');
+        setBenchmarkPct(String(selectedEng.benchmark_percentage || '5.00'));
+        setOverallMat(ov);
+        setPerfMat(Number(selectedEng.performance_materiality || ov * 0.75));
+        setTrivialThreshold(Number(selectedEng.clearly_trivial_threshold || ov * 0.05));
+        if (pct > 0) {
+          setBenchmarkAmount(((ov * 100) / pct).toFixed(2));
+        }
+      }
 
-      const [execData, wConfig, faData, agingData, rpData, forensicRes, clausesData, appRes, chkRes] = await Promise.all([
+      const [execData, wConfig, faData, agingData, rpData, forensicRes, clausesData, appRes, chkRes, advRes] = await Promise.all([
         api.getProcedureExecutions().catch(() => []),
         api.getWorkflowConfig(resolvedId || undefined).catch(() => null),
         api.getFixedAssets(resolvedId || undefined).catch(() => []),
@@ -123,6 +163,7 @@ export const AuditorSuitePage: React.FC = () => {
         api.getStatutoryClauses(resolvedId || undefined).catch(() => []),
         api.getStatutoryApplicability(resolvedId || undefined).catch(() => null),
         api.getCompletionChecklist(resolvedId || undefined).catch(() => null),
+        api.getAdvancedAnalytics(resolvedId || undefined).catch(() => null),
       ]);
 
       setExecutions(execData || []);
@@ -133,6 +174,7 @@ export const AuditorSuitePage: React.FC = () => {
       setForensicData(forensicRes);
       setStatutoryClauses(Array.isArray(clausesData) ? clausesData : []);
       setApplicability(appRes);
+      setAdvancedData(advRes);
 
       let safeChecklist: CompletionChecklistResult | null = null;
       if (chkRes && typeof chkRes === 'object' && !('detail' in chkRes)) {
@@ -218,7 +260,7 @@ export const AuditorSuitePage: React.FC = () => {
     try {
       const res = await api.initializeStatutoryClauses(activeEngagementId || 1);
       setStatutoryClauses(res.clauses || []);
-      setSuccessMsg(res.message || "100% Autonomous AI Audit Completed: All clauses audited and workpapers approved.");
+      setSuccessMsg(res.message || "Initialized statutory clauses and drafted evidence-linked SA 230 working papers awaiting reviewer sign-off.");
       await loadData(activeEngagementId || undefined);
       setTimeout(() => setSuccessMsg(null), 5000);
     } catch (err: any) {
@@ -255,7 +297,7 @@ export const AuditorSuitePage: React.FC = () => {
                   </span>
                 </div>
                 <div className="text-xs font-bold text-slate-900">
-                  {engagements.find((e) => e.id === activeEngagementId)?.company_name || 'Active Audit Client'} &bull; {engagements.find((e) => e.id === activeEngagementId)?.title || 'FY 2024-25'}
+                  {engagements.find((e) => e.id === activeEngagementId)?.company_name || 'Active Audit Client'} &bull; {engagements.find((e) => e.id === activeEngagementId)?.title || 'Period Pending'}
                 </div>
               </div>
             </div>
@@ -359,6 +401,15 @@ export const AuditorSuitePage: React.FC = () => {
           >
             <Sliders className="w-4 h-4" />
             <span>SA 320 & Execution</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('advanced')}
+            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+              activeTab === 'advanced' ? 'bg-blue-600 text-white shadow-xs' : 'bg-slate-50 text-slate-700 hover:bg-slate-100'
+            }`}
+          >
+            <DollarSign className="w-4 h-4" />
+            <span>Cash Flow, Tax & Sampling</span>
           </button>
           <button
             onClick={() => setActiveTab('completion')}
@@ -897,10 +948,24 @@ export const AuditorSuitePage: React.FC = () => {
                   </span>
                 </div>
 
-                <div className="grid grid-cols-2 gap-4 mb-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4">
                   <div>
                     <label className="text-[11px] font-semibold text-slate-600 mb-1 block">
-                      PBT Benchmark Amount (₹)
+                      Benchmark Basis
+                    </label>
+                    <select
+                      value={materialityBenchmark}
+                      onChange={(e) => setMaterialityBenchmark(e.target.value)}
+                      className="w-full px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-medium bg-white focus:ring-1 focus:ring-blue-600 outline-none"
+                    >
+                      <option value="PBT">Profit Before Tax (PBT)</option>
+                      <option value="TURNOVER">Revenue / Turnover</option>
+                      <option value="TOTAL_ASSETS">Total Assets</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[11px] font-semibold text-slate-600 mb-1 block">
+                      Benchmark Amount (₹)
                     </label>
                     <input
                       type="text"
@@ -948,6 +1013,18 @@ export const AuditorSuitePage: React.FC = () => {
                     </div>
                   </div>
                 </div>
+                {activeEngagementId && (
+                  <div className="mt-3 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={handleSaveMateriality}
+                      disabled={isSavingMateriality}
+                      className="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold transition cursor-pointer disabled:opacity-50"
+                    >
+                      {isSavingMateriality ? 'Saving Materiality...' : 'Save Materiality to Engagement'}
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Action Card: Run Substantive Testing */}
@@ -1182,6 +1259,173 @@ export const AuditorSuitePage: React.FC = () => {
         )}
 
         {/* OVERRIDE EXCEPTION MODAL */}
+        {activeTab === 'advanced' && (
+          <div className="space-y-6">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              {/* Cash Flow Statement */}
+              <div className="bg-white rounded-3xl border border-slate-200/90 p-6 shadow-xs space-y-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">Cash Flow Statement (Ind AS 7 / AS-3)</h3>
+                    <p className="text-xs text-slate-500">{advancedData?.cash_flow?.standard || 'Operating, Investing & Financing Cash Flows'}</p>
+                  </div>
+                  <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold border ${
+                    advancedData?.cash_flow?.is_cash_reconciled
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      : 'bg-amber-50 text-amber-700 border-amber-200'
+                  }`}>
+                    {advancedData?.cash_flow?.is_cash_reconciled ? 'CASH RECONCILED' : 'REVIEW VARIANCE'}
+                  </span>
+                </div>
+                <div className="divide-y divide-slate-100 text-xs">
+                  {[
+                    ['Operating Cash Flow', advancedData?.cash_flow?.operating_cash_flow],
+                    ['Investing Cash Flow', advancedData?.cash_flow?.investing_cash_flow],
+                    ['Financing Cash Flow', advancedData?.cash_flow?.financing_cash_flow],
+                    ['Opening Cash & Equivalents', advancedData?.cash_flow?.opening_cash_and_equivalents],
+                    ['Derived Closing Cash', advancedData?.cash_flow?.derived_closing_cash],
+                    ['Balance Sheet Closing Cash', advancedData?.cash_flow?.balance_sheet_closing_cash],
+                  ].map(([label, val]) => (
+                    <div key={String(label)} className="py-2 flex items-center justify-between">
+                      <span className="text-slate-600">{label}</span>
+                      <span className="font-mono font-bold text-slate-900">₹{Number(val || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+                    </div>
+                  ))}
+                </div>
+                {advancedData?.cash_flow?.limitation_note && (
+                  <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-2.5">
+                    {advancedData.cash_flow.limitation_note}
+                  </p>
+                )}
+              </div>
+
+              {/* Income Tax & Deferred Tax Computation */}
+              <div className="bg-white rounded-3xl border border-slate-200/90 p-6 shadow-xs space-y-4">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">Income Tax & Deferred Tax Computation</h3>
+                  <p className="text-xs text-slate-500">{advancedData?.tax_computation?.regime || 'Income Tax Act 1961'}</p>
+                </div>
+                <div className="divide-y divide-slate-100 text-xs">
+                  {[
+                    ['Audited Profit Before Tax (PBT)', advancedData?.tax_computation?.audited_profit_before_tax],
+                    ['Add: Book Dep Disallowed (Sch II)', advancedData?.tax_computation?.add_book_depreciation_disallowed],
+                    ['Add: Sec 40A(3) Cash > ₹10,000', advancedData?.tax_computation?.add_sec_40a3_cash_disallowance],
+                    ['Add: Sec 43B(h) Overdue MSME', advancedData?.tax_computation?.add_sec_43bh_msme_overdue_disallowance],
+                    ['Add: Sec 36(1)(va) Late PF/ESI', advancedData?.tax_computation?.add_sec_36_1_va_pf_esi_late_deposit],
+                    ['Less: IT Act Sec 32 Depreciation', advancedData?.tax_computation?.less_sec_32_it_depreciation],
+                    ['Computed Net Taxable Income', advancedData?.tax_computation?.computed_net_taxable_income],
+                    ['Estimated Current Tax (25.168%)', advancedData?.tax_computation?.estimated_current_tax_liability],
+                    [advancedData?.tax_computation?.deferred_tax?.type || 'Deferred Tax', advancedData?.tax_computation?.deferred_tax?.amount],
+                  ].map(([label, val]) => (
+                    <div key={String(label)} className="py-2 flex items-center justify-between">
+                      <span className="text-slate-600">{label}</span>
+                      <span className="font-mono font-bold text-slate-900">₹{Number(val || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Benford + SA 530 Audit Sampling */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <div className="bg-white rounded-3xl border border-slate-200/90 p-6 shadow-xs space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-bold text-slate-900">Benford&apos;s Law First-Digit Analysis (SA 240)</h3>
+                  <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-slate-100 text-slate-700">
+                    {advancedData?.benford?.conformity || 'INSUFFICIENT_SAMPLE'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-600">{advancedData?.benford?.notice || 'Awaiting >= 30 voucher records >= ₹100.'}</p>
+                {Array.isArray(advancedData?.benford?.digits) && advancedData.benford.digits.length > 0 && (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs border-collapse">
+                      <thead>
+                        <tr className="border-b border-slate-200 text-slate-500">
+                          <th className="py-1.5 px-2">Digit</th>
+                          <th className="py-1.5 px-2">Count</th>
+                          <th className="py-1.5 px-2">Observed %</th>
+                          <th className="py-1.5 px-2">Expected %</th>
+                          <th className="py-1.5 px-2">Variance</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {advancedData.benford.digits.map((d: any) => (
+                          <tr key={d.digit} className={d.flagged ? 'bg-rose-50/70' : ''}>
+                            <td className="py-1.5 px-2 font-bold">{d.digit}</td>
+                            <td className="py-1.5 px-2">{d.observed_count}</td>
+                            <td className="py-1.5 px-2">{d.observed_pct}%</td>
+                            <td className="py-1.5 px-2">{d.expected_pct}%</td>
+                            <td className="py-1.5 px-2 font-mono">{d.variance_pct}%</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-white rounded-3xl border border-slate-200/90 p-6 shadow-xs space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-bold text-slate-900">SA 530 Audit Sampling (Stratified + MUS)</h3>
+                  <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
+                    Coverage: {advancedData?.sampling?.coverage_percent ?? 0}%
+                  </span>
+                </div>
+                <p className="text-xs text-slate-600">
+                  Selected {advancedData?.sampling?.sample_count ?? 0} of {advancedData?.sampling?.population_count ?? 0} vouchers
+                  (Key: {advancedData?.sampling?.key_items_count ?? 0}, Risk: {advancedData?.sampling?.risk_items_count ?? 0}, MUS: {advancedData?.sampling?.mus_items_count ?? 0}).
+                </p>
+                <div className="max-h-60 overflow-y-auto divide-y divide-slate-100 text-xs">
+                  {(advancedData?.sampling?.samples || []).slice(0, 12).map((s: any, idx: number) => (
+                    <div key={`${s.id}-${idx}`} className="py-2 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-800 truncate">{s.voucher_number} · {s.account}</div>
+                        <div className="text-[10px] text-slate-500">{s.stratum} · {s.date}</div>
+                      </div>
+                      <span className="font-mono font-bold text-slate-900 shrink-0">
+                        ₹{Number(s.amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Adjusted Trial Balance */}
+            {Array.isArray(advancedData?.adjusted_trial_balance?.rows) && advancedData.adjusted_trial_balance.rows.length > 0 && (
+              <div className="bg-white rounded-3xl border border-slate-200/90 p-6 shadow-xs space-y-3 overflow-x-auto">
+                <h3 className="text-sm font-bold text-slate-900">Adjusted Trial Balance (Unadjusted -&gt; AJE -&gt; Audited)</h3>
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500 uppercase text-[10px]">
+                      <th className="py-2 px-3">Account</th>
+                      <th className="py-2 px-3 text-right">Unadj Dr</th>
+                      <th className="py-2 px-3 text-right">Unadj Cr</th>
+                      <th className="py-2 px-3 text-right">AJE Dr</th>
+                      <th className="py-2 px-3 text-right">AJE Cr</th>
+                      <th className="py-2 px-3 text-right">Audited Dr</th>
+                      <th className="py-2 px-3 text-right">Audited Cr</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {advancedData.adjusted_trial_balance.rows.map((r: any, i: number) => (
+                      <tr key={`${r.account_code}-${i}`}>
+                        <td className="py-2 px-3 font-medium text-slate-800">{r.account_name}</td>
+                        <td className="py-2 px-3 text-right font-mono">{r.unadjusted_debit}</td>
+                        <td className="py-2 px-3 text-right font-mono">{r.unadjusted_credit}</td>
+                        <td className="py-2 px-3 text-right font-mono text-blue-700">{r.aje_debit}</td>
+                        <td className="py-2 px-3 text-right font-mono text-blue-700">{r.aje_credit}</td>
+                        <td className="py-2 px-3 text-right font-mono font-bold">{r.adjusted_debit}</td>
+                        <td className="py-2 px-3 text-right font-mono font-bold">{r.adjusted_credit}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
         {overrideModalCode && (
           <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50">
             <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4 border border-slate-200">
@@ -1231,7 +1475,7 @@ export const AuditorSuitePage: React.FC = () => {
         <StatutoryClauseDetailModal
           clause={selectedClause}
           companyName={engagements.find((e) => e.id === activeEngagementId)?.company_name || 'Active Audit Client'}
-          financialYear={engagements.find((e) => e.id === activeEngagementId)?.title || 'FY 2024-25'}
+          financialYear={engagements.find((e) => e.id === activeEngagementId)?.fy_label || engagements.find((e) => e.id === activeEngagementId)?.title || 'Current Period'}
           onClose={() => setSelectedClause(null)}
           onSave={(updated) => {
             setSelectedClause(updated);

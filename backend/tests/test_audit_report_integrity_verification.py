@@ -204,19 +204,16 @@ class TestAuditReportIntegrityAndConsistency:
         assert "Mandatory Key Financial Ratios" in full_text
 
         # Statutory assurance matrix (CARO 2020 & Form 3CD) and sign-off
-        assert "4. Statutory Assurance Matrix — CARO 2020 Compliance Annexure" in full_text
+        assert "4. Draft CARO 2020 Screening Matrix" in full_text
         assert "5. Tax Audit (Form 3CD)" in full_text
         assert "6. Independent Statutory Auditor's Report" in full_text
         assert "7. Statutory Auditor Official Sign-Off & Physical Signature" in full_text
 
         # Statutory matrix evidence and conclusion columns must be cleanly separated
         assert "CARO Clause 3(i)(a)" in full_text
-        assert "COMPLIANT" in full_text
-        assert "CLEARED" in full_text
+        assert "REVIEW REQUIRED" in full_text
         assert "Form 3CD Clause 21(d)" in full_text
-        assert "Daybook cash vouchers" in full_text
-        assert "10,000 threshold" in full_text
-        assert "(Nil Violations)" in full_text
+        assert "Independent Evidence Review Pending" in full_text
         assert "₹" in full_text, "Report must use the Indian Rupee symbol (₹) for currency figures"
 
         # Also test ReportGeneratorService.generate_pdf_report

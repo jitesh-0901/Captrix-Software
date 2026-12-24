@@ -1,17 +1,32 @@
 from rest_framework import viewsets, status
 from rest_framework.response import Response
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from .models import Company, FinancialYear, Engagement, EngagementWorkflowConfig, EntityType, EngagementType
 from .serializers import (
     CompanySerializer, FinancialYearSerializer, EngagementSerializer,
     EngagementWorkflowConfigSerializer
 )
 from decimal import Decimal
+from django.db import transaction
+from django.conf import settings
+from apps.core.security import TenantScopedModelViewSet, is_production_mode, require_roles
 
 
-class CompanyViewSet(viewsets.ModelViewSet):
+class CompanyViewSet(TenantScopedModelViewSet):
     queryset = Company.objects.all().prefetch_related('financial_years', 'engagements')
     serializer_class = CompanySerializer
+
+    def perform_create(self, serializer):
+        if 'jurisdiction_code' not in self.request.data or 'functional_currency' not in self.request.data:
+            raise ValidationError({
+                'scope': 'Set the legal jurisdiction and functional currency explicitly; support checks depend on them.'
+            })
+        self._validate_tenant_relations(serializer.validated_data)
+        if not self.request.user.is_authenticated:
+            serializer.save()
+            return
+        serializer.save(created_by=self.request.user)
 
     @action(detail=True, methods=['get'])
     def summary(self, request, pk=None):
@@ -29,6 +44,7 @@ class CompanyViewSet(viewsets.ModelViewSet):
         })
 
     def perform_destroy(self, instance):
+        require_roles(self.request.user, {'ADMIN'}, 'Only an administrator can delete a company.')
         from apps.ingestion.models import ProcessingRun, Document
         ProcessingRun.objects.filter(company=instance).delete()
         eng_ids = list(instance.engagements.values_list('id', flat=True))
@@ -37,17 +53,16 @@ class CompanyViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['delete', 'post'])
     def clear_all(self, request):
-        count = Company.objects.all().count()
-        Company.objects.all().delete()
-        from apps.ingestion.models import ProcessingRun, Document
-        ProcessingRun.objects.all().delete()
-        Document.objects.all().delete()
+        require_roles(request.user, {'ADMIN'}, 'Only an administrator can clear company records.')
+        companies = self.get_queryset()
+        count = companies.count()
+        companies.delete()
         return Response({
             'message': f'Successfully removed {count} client entities',
             'deleted_count': count
         }, status=status.HTTP_200_OK)
 
-class FinancialYearViewSet(viewsets.ModelViewSet):
+class FinancialYearViewSet(TenantScopedModelViewSet):
     queryset = FinancialYear.objects.all()
     serializer_class = FinancialYearSerializer
 
@@ -58,9 +73,63 @@ class FinancialYearViewSet(viewsets.ModelViewSet):
             qs = qs.filter(company_id=company_id)
         return qs
 
-class EngagementViewSet(viewsets.ModelViewSet):
+class EngagementViewSet(TenantScopedModelViewSet):
     queryset = Engagement.objects.all().select_related('company', 'financial_year')
     serializer_class = EngagementSerializer
+
+    @action(detail=False, methods=['post'], url_path='create-workspace')
+    def create_workspace(self, request):
+        """Create a financial period and engagement as one scoped transaction."""
+        company_id = request.data.get('company')
+        company = Company.objects.filter(pk=company_id).first()
+        if not company:
+            return Response({'company': 'Select an existing company.'}, status=status.HTTP_400_BAD_REQUEST)
+        self._validate_tenant_relations({'company': company})
+        with transaction.atomic():
+            fy_label = request.data.get('fy_label')
+            financial_year = FinancialYear.objects.filter(company=company, label=fy_label).first()
+            if financial_year:
+                if (str(financial_year.start_date) != request.data.get('start_date') or
+                        str(financial_year.end_date) != request.data.get('end_date')):
+                    return Response(
+                        {'financial_year': 'That label already exists for this company with different dates.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+            else:
+                fy_serializer = FinancialYearSerializer(data={
+                    'company': company.pk,
+                    'label': fy_label,
+                    'start_date': request.data.get('start_date'),
+                    'end_date': request.data.get('end_date'),
+                })
+                if not fy_serializer.is_valid():
+                    transaction.set_rollback(True)
+                    return Response(fy_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+                financial_year = fy_serializer.save()
+            engagement_data = {
+                'company': company.pk,
+                'financial_year': financial_year.pk,
+                'title': request.data.get('title'),
+                'engagement_type': request.data.get('engagement_type'),
+            }
+            engagement_serializer = EngagementSerializer(data=engagement_data)
+            if not engagement_serializer.is_valid():
+                transaction.set_rollback(True)
+                return Response(engagement_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+            user = request.user
+            if is_production_mode() and user.is_authenticated and not (user.is_staff or user.is_superuser):
+                engagement = engagement_serializer.save(lead_partner=user)
+            else:
+                engagement = engagement_serializer.save()
+        return Response(EngagementSerializer(engagement).data, status=status.HTTP_201_CREATED)
+
+    def perform_create(self, serializer):
+        user = self.request.user
+        if is_production_mode() and user.is_authenticated and not (user.is_staff or user.is_superuser):
+            self._validate_tenant_relations(serializer.validated_data)
+            serializer.save(lead_partner=user)
+            return
+        super().perform_create(serializer)
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -277,11 +346,25 @@ class EngagementViewSet(viewsets.ModelViewSet):
         result = EngagementCompletionService.evaluate_checklist(engagement)
         return Response(result)
 
+    @action(detail=True, methods=['get'])
+    def readiness(self, request, pk=None):
+        """Returns deduplicated finalization blockers and structured UI resolution actions."""
+        from apps.audit.finalization_service import AuditFinalizationService
+        engagement = self.get_object()
+        opinion_type = request.query_params.get('opinion_type', 'UNMODIFIED')
+        basis_for_opinion = request.query_params.get('basis_for_opinion', '')
+        result = AuditFinalizationService.get_actionable_readiness(
+            engagement=engagement,
+            user=request.user,
+            opinion_type=opinion_type,
+            basis_for_opinion=basis_for_opinion,
+        )
+        return Response(result)
+
     @action(detail=True, methods=['post'])
     def finalize(self, request, pk=None):
         """Attempts to finalize the engagement. Fails closed if mandatory blockers remain."""
         from apps.audit.finalization_service import AuditFinalizationService
-        from django.contrib.auth.models import User
 
         engagement = self.get_object()
 
@@ -294,14 +377,11 @@ class EngagementViewSet(viewsets.ModelViewSet):
 
         user = request.user
         if not user or not user.is_authenticated:
-            if has_ca_input:
-                user = engagement.lead_partner or User.objects.filter(is_staff=True).first() or User.objects.first()
-            else:
-                return Response({
-                    'success': False,
-                    'message': 'Authentication required. Anonymous users cannot finalize an engagement.',
-                    'blockers': ['Authentication required. Please sign in with an authorized Senior CA Partner account.']
-                }, status=status.HTTP_401_UNAUTHORIZED)
+            return Response({
+                'success': False,
+                'message': 'Authentication required. Anonymous users cannot finalize an engagement.',
+                'blockers': ['Authentication required. Please sign in with an authorized Senior CA Partner account.']
+            }, status=status.HTTP_401_UNAUTHORIZED)
 
         profile = getattr(user, 'profile', None)
         role = getattr(profile, 'role', None) if profile else None
@@ -319,31 +399,159 @@ class EngagementViewSet(viewsets.ModelViewSet):
             }, status=status.HTTP_403_FORBIDDEN)
 
         justification = request.data.get('justification', '')
+        opinion_type = request.data.get('opinion_type', 'UNMODIFIED')
+        basis_for_opinion = request.data.get('basis_for_opinion', '')
         ca_credentials = None
         if has_ca_input or (profile and getattr(profile, 'membership_number', None)):
             ca_credentials = {
                 'ca_name': (request.data.get('ca_name') or request.data.get('caName') or f"{user.first_name} {user.last_name}".strip() or user.username).strip(),
                 'ca_member_no': str(request.data.get('ca_member_no') or request.data.get('caMemberNo') or getattr(profile, 'membership_number', '')).strip(),
-                'ca_firm_no': str(request.data.get('ca_firm_no') or request.data.get('caFirmNo') or getattr(profile, 'firm_name', '')).strip(),
+                'ca_firm_no': str(request.data.get('ca_firm_no') or request.data.get('caFirmNo') or '').strip(),
                 'udin': str(request.data.get('udin') or request.data.get('recordedUdin') or '').strip(),
             }
 
-        auto_resolve = bool(
-            request.data.get('auto_resolve_blockers')
-            or request.data.get('resolve_blockers')
-            or (ca_credentials and (ca_credentials.get('auto_resolve_blockers') or ca_credentials.get('resolve_blockers')))
-            or has_ca_input  # Lead CA partner providing statutory credentials & UDIN constitutes formal sign-off approval
-        )
         result = AuditFinalizationService.finalize_engagement(
             engagement=engagement,
             user=user,
             justification=justification,
             ca_credentials=ca_credentials,
-            auto_resolve_blockers=auto_resolve
+            auto_resolve_blockers=False,
+            opinion_type=opinion_type,
+            basis_for_opinion=basis_for_opinion,
         )
         if not result['success']:
             return Response(result, status=status.HTTP_400_BAD_REQUEST)
         return Response(result)
+
+    @action(detail=True, methods=['get', 'post'], url_path='verify-partner-authorization')
+    def verify_partner_authorization(self, request, pk=None):
+        """
+        Server-side workflow to register and verify CA identity, FRN, and ICAI UDIN portal receipt.
+        Strictly requires authenticated Partner or Admin (separate from workpaper preparer).
+        """
+        import re
+        import uuid
+        from apps.core.models import PartnerAuthorizationRecord, AuditLog
+        from apps.reporting.models import Workpaper
+
+        engagement = self.get_object()
+        if request.method == 'GET':
+            auth_rec = getattr(engagement, 'partner_authorization', None)
+            if not auth_rec or auth_rec.is_revoked:
+                return Response({'verified': False})
+            return Response({
+                'verified': True,
+                'authorization_record_id': auth_rec.authorization_record_id,
+                'ca_name': auth_rec.ca_name,
+                'membership_number': auth_rec.membership_number,
+                'firm_registration_number': auth_rec.firm_registration_number,
+                'udin': auth_rec.udin,
+                'verification_source': auth_rec.verification_source,
+                'verification_reference': auth_rec.verification_reference,
+                'verified_at': auth_rec.verified_at.isoformat() if auth_rec.verified_at else None,
+            })
+
+        user = request.user
+        if not user or not user.is_authenticated:
+            return Response({'detail': 'Authentication required.'}, status=status.HTTP_401_UNAUTHORIZED)
+
+        profile = getattr(user, 'profile', None)
+        role = getattr(profile, 'role', None) if profile else None
+        is_allowed = user.is_staff or user.is_superuser or role in {'PARTNER', 'ADMIN'}
+        if not is_allowed:
+            return Response(
+                {'detail': 'Only an authorized CA Partner or System Administrator can verify partner credentials.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        # SA 220 Separation of Duties: preparer of engagement workpapers cannot self-certify
+        if Workpaper.objects.filter(engagement=engagement, preparer=user).exists() and not user.is_superuser:
+            return Response(
+                {'detail': 'Separation of duties (SA 220): A workpaper preparer cannot verify CA sign-off credentials for their own engagement.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        ca_name = str(request.data.get('ca_name') or f"{user.first_name} {user.last_name}".strip() or user.username).strip()
+        mem_no = str(request.data.get('membership_number') or request.data.get('ca_member_no') or '').strip()
+        frn = str(request.data.get('firm_registration_number') or request.data.get('ca_firm_no') or '').strip().upper()
+        udin = str(request.data.get('udin') or '').strip().upper()
+        ver_source = str(request.data.get('verification_source') or 'ICAI_UDIN_PORTAL_RECEIPT').strip()
+        ver_ref = str(request.data.get('verification_reference') or '').strip()
+        affirmation = bool(request.data.get('partner_affirmation', False))
+
+        if not ca_name:
+            return Response({'detail': 'Signing CA Partner full name is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        if not re.match(r'^\d{5,6}$', mem_no) or mem_no in {'00000', '000000', '999999'}:
+            return Response({'detail': 'Valid 5 or 6 digit ICAI Membership Number is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        if not re.match(r'^[0-9A-Z]{5,8}$', frn) or frn in {'XXXXXX'}:
+            return Response({'detail': 'Valid ICAI Firm Registration Number (FRN) is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        if len(udin) != 18 or not udin.isalnum() or udin[2:8] != mem_no.zfill(6):
+            return Response(
+                {'detail': 'Valid 18-character ICAI UDIN whose characters 3-8 match the CA Membership Number is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if len(ver_ref) < 4:
+            return Response(
+                {'detail': 'External ICAI UDIN portal / firm compliance verification reference ID (>= 4 chars) is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not affirmation:
+            return Response({'detail': 'Statutory Partner Affirmation is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        record_uid = f"CA-AUTH-{engagement.id}-{uuid.uuid4().hex[:10].upper()}"
+        auth_rec, _ = PartnerAuthorizationRecord.objects.update_or_create(
+            engagement=engagement,
+            defaults={
+                'verified_by': user,
+                'ca_name': ca_name,
+                'membership_number': mem_no,
+                'firm_registration_number': frn,
+                'udin': udin,
+                'verification_source': ver_source,
+                'verification_reference': ver_ref,
+                'authorization_record_id': record_uid,
+                'partner_affirmation': True,
+                'is_revoked': False,
+            },
+        )
+        engagement.udin = udin
+        meta = dict(engagement.finalization_metadata or {})
+        meta.update({
+            'ca_name': ca_name,
+            'ca_member_no': mem_no,
+            'ca_firm_no': frn,
+            'udin': udin,
+            'authorization_record_id': auth_rec.authorization_record_id,
+            'verification_source': ver_source,
+            'verification_reference': ver_ref,
+        })
+        engagement.finalization_metadata = meta
+        engagement.save(update_fields=['udin', 'finalization_metadata'])
+
+        AuditLog.objects.create(
+            user=user,
+            action='PARTNER_AUTHORIZATION_VERIFIED',
+            entity_type='Engagement',
+            entity_id=str(engagement.id),
+            details={
+                'authorization_record_id': auth_rec.authorization_record_id,
+                'membership_number': mem_no,
+                'firm_registration_number': frn,
+                'verification_source': ver_source,
+            },
+        )
+
+        return Response({
+            'verified': True,
+            'authorization_record_id': auth_rec.authorization_record_id,
+            'ca_name': auth_rec.ca_name,
+            'membership_number': auth_rec.membership_number,
+            'firm_registration_number': auth_rec.firm_registration_number,
+            'udin': auth_rec.udin,
+            'verification_source': auth_rec.verification_source,
+            'verification_reference': auth_rec.verification_reference,
+            'verified_at': auth_rec.verified_at.isoformat() if auth_rec.verified_at else None,
+        })
 
     @action(detail=True, methods=['post'])
     def override_exception(self, request, pk=None):
@@ -377,7 +585,7 @@ class EngagementViewSet(viewsets.ModelViewSet):
             return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
 
-class EngagementWorkflowConfigViewSet(viewsets.ModelViewSet):
+class EngagementWorkflowConfigViewSet(TenantScopedModelViewSet):
     queryset = EngagementWorkflowConfig.objects.all().select_related('engagement')
     serializer_class = EngagementWorkflowConfigSerializer
 

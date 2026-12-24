@@ -1,6 +1,7 @@
 import os
 import re
 import logging
+import sys
 from collections import defaultdict
 from decimal import Decimal
 from typing import Dict, Any, List, Optional, Tuple
@@ -13,6 +14,11 @@ _docling_converter = None
 def get_docling_converter():
     """Lazily initializes and caches the Docling DocumentConverter singleton."""
     global _docling_converter
+    # The bundled NativePdfPipeline currently causes process-level access
+    # violations on Windows. Keep the stable pdfplumber/RapidOCR fallbacks in
+    # service unless an operator explicitly opts into this native dependency.
+    if sys.platform == 'win32' and os.environ.get('CAPTRIX_ENABLE_DOCLING_NATIVE', '').strip().lower() not in {'1', 'true', 'yes', 'on'}:
+        return None
     if _docling_converter is None:
         try:
             from docling.document_converter import DocumentConverter, PdfFormatOption
@@ -46,9 +52,13 @@ class DoclingOCREngine:
     @classmethod
     def get_engine_metadata(cls) -> Dict[str, Any]:
         docling_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "Docling OCR"))
+        windows_opt_in_required = (
+            sys.platform == 'win32' and
+            os.environ.get('CAPTRIX_ENABLE_DOCLING_NATIVE', '').strip().lower() not in {'1', 'true', 'yes', 'on'}
+        )
         return {
             "engine": "Docling-OCR",
-            "status": "OPERATIONAL" if cls.is_available() else "UNAVAILABLE",
+            "status": "DISABLED_UNSTABLE_PLATFORM" if windows_opt_in_required else ("OPERATIONAL" if cls.is_available() else "UNAVAILABLE"),
             "pipeline": "NativePdfPipeline",
             "source_path": docling_path,
             "license": "MIT",
@@ -109,6 +119,7 @@ class DoclingOCREngine:
 
             # Strategy A: If Docling extracted structured table objects
             if getattr(doc, 'tables', None) and len(doc.tables) > 0:
+                table_results = []
                 for t_idx, table in enumerate(doc.tables):
                     df = table.export_to_dataframe()
                     if df.empty or len(df.columns) < 2:
@@ -116,36 +127,53 @@ class DoclingOCREngine:
 
                     raw_rows = [list(df.columns)] + df.values.tolist()
                     start_data_idx, raw_headers = detect_best_header_row_and_stitch(raw_rows)
-                    headers = deduplicate_headers([normalize_financial_header_name(h) for h in raw_headers])
-                    doc_type = classify_document_by_name_and_headers(original_filename, headers)
+                    t_headers = deduplicate_headers([normalize_financial_header_name(h) for h in raw_headers])
+                    t_doc_type = classify_document_by_name_and_headers(original_filename, t_headers)
+                    t_records = []
 
                     for r_idx, row in enumerate(raw_rows[start_data_idx:], start=1):
                         row_dict = {}
-                        for c_idx, h in enumerate(headers):
+                        for c_idx, h in enumerate(t_headers):
                             val = clean_cell_text(row[c_idx]) if c_idx < len(row) else ''
                             row_dict[h] = val
 
-                        is_noise, _ = is_noise_or_carryover_row(row_dict, headers)
+                        is_noise, _ = is_noise_or_carryover_row(row_dict, t_headers)
                         if is_noise:
                             continue
 
-                        norm_row, is_valid = clean_and_flatten_tally_record(row_dict, headers, doc_type)
+                        norm_row, is_valid = clean_and_flatten_tally_record(row_dict, t_headers, t_doc_type)
                         if is_valid:
-                            records.append({
-                                'row_index': len(records) + 1,
+                            t_records.append({
+                                'row_index': len(t_records) + 1,
                                 'source_location': f"Docling:Table_{t_idx + 1}_Row_{r_idx}",
                                 'raw': norm_row,
                             })
 
-                    if records:
-                        return {
-                            'doc_type': doc_type,
-                            'headers': headers,
-                            'records': records,
-                            'summary_metadata': summary_metadata,
-                            'ocr_engine_used': 'Docling-OCR',
-                            'source_traceability': True
-                        }
+                    if t_records:
+                        table_results.append({
+                            'sheet_name': f"Docling_Table_{t_idx + 1}",
+                            'doc_type': t_doc_type,
+                            'headers': t_headers,
+                            'records': t_records,
+                        })
+
+                if table_results:
+                    typed = [t for t in table_results if t['doc_type'] != 'UNKNOWN']
+                    pool = typed if typed else table_results
+                    prio = {'TRIAL_BALANCE': 1, 'GENERAL_LEDGER': 2, 'BANK_STATEMENT': 3, 'FIXED_ASSET_REGISTER': 4, 'GSTR_2B': 5, 'SUBLEDGER_AGING': 6, 'PURCHASE_REGISTER': 7, 'SALES_REGISTER': 8}
+                    pool.sort(key=lambda t: prio.get(t['doc_type'], 99))
+                    best = pool[0]
+                    return {
+                        'doc_type': best['doc_type'],
+                        'headers': best['headers'],
+                        'records': best['records'],
+                        'sheet_name': best['sheet_name'],
+                        'is_multi_sheet': len(typed) > 1,
+                        'sheets': typed if len(typed) > 1 else [],
+                        'summary_metadata': summary_metadata,
+                        'ocr_engine_used': 'Docling-OCR',
+                        'source_traceability': True
+                    }
 
             # Strategy B: Sub-millimeter Coordinate Clustering from Docling Items
             lines_by_page = defaultdict(lambda: defaultdict(list))

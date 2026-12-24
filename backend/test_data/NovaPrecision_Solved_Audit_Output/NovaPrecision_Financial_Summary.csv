@@ -1,0 +1,43 @@
+CAPTRIX AI - CONSOLIDATED AUDIT REPORT SUMMARY
+Company Name,NovaPrecision Components Private Limited
+Financial Year,FY 2025-26
+Generated At,2026-12-09T06:54:25.672148+00:00
+Engagement Status,FINAL CERTIFIED (CA SIGNED)
+Audit Opinion Readiness,FINAL STATUTORY OPINION (True and Fair View)
+Report Integrity Gate Verdict,PASS (CLEAN TO SIGN)
+
+FINANCIAL OVERVIEW
+Metric,Amount (INR),Status / Notes
+Revenue from Operations,17000000.00,Operating Turnover
+Total Expenses,13504739.73,Operating & Admin Expenses
+Net Profit / Loss,3495260.27,Profit / (Loss) for the period
+Total Assets,17295260.27,Non-Current + Current Assets
+Shareholders' Funds (Equity),12695260.27,Capital & Reserves
+Total Liabilities,4600000.00,Non-Current + Current Liabilities
+Total Equity & Liabilities,17295260.27,Shareholders' Funds + Liabilities
+Balance Sheet Difference,0.00,BALANCED (Total Assets = Total Equity & Liabilities)
+Trial Balance Difference,0.00,BALANCED (In Double-Entry Equilibrium)
+Bank Reconciliation Status,,BALANCED
+Revenue Verification Status,,VERIFIED (GSTR-1 / Sales Register & E-Way Bill verified)
+
+KEY AUDIT EXCEPTIONS
+ID,Severity,Rule Code,Category,Amount Involved (INR),Status,Observation
+EXC-5040,HIGH,RULE_MSME_OVERDUE_43BH,TAX_AUDIT_3CD,420000.00,RESOLVED,"Section 43B(h) Disallowance: Overdue MSME Payables (₹420,000.00)"
+EXC-5039,HIGH,RULE_DEPRECIATION_VARIANCE,ACCURACY,95260.27,AJE_POSTED,"Depreciation Variance: Schedule II (₹854,739.73) vs Books (₹950,000.00)"
+EXC-5036,CRITICAL,RULE_40A3_CASH_LIMIT,TAX_AUDIT_3CD,28500.00,RESOLVED,"Section 40A(3) Cash Payment Violation (> ₹10,000): PV-CASH-40A3"
+
+WORKPAPERS INDEX
+Reference,Audit Area,Title,Preparer,Reviewer,Status
+WP-A101,Cash and Bank (SA 501 / SA 505),Cash and Bank Balances Audit & BRS Verification,jitesh,lead_partner_ca,APPROVED
+WP-A102,General Ledger & Trial Balance (SA 500),General Ledger Roll-Forward & Trial Balance Mathematical Accuracy,jitesh,lead_partner_ca,APPROVED
+WP-B201,Revenue from Operations (Ind AS 115),Revenue Recognition & Period-End Cut-off Testing,jitesh,lead_partner_ca,APPROVED
+WP-B202,Substantive Cross-Verification (SA 500),Cross-Document Reconciliation (Registers vs Control Accounts),jitesh,lead_partner_ca,APPROVED
+WP-C601,"Companies (Auditor's Report) Order, 2020",CARO 2020 Order Compliance Matrix (21 Clauses Assurance),jitesh,lead_partner_ca,APPROVED
+WP-F501,"Property, Plant & Equipment (Companies Act Sch II / Income Tax Sec 32 / AS 10)",Fixed Assets Register (FAR) & Dual Depreciation Recalculation,jitesh,lead_partner_ca,APPROVED
+WP-G401,Indirect Tax Compliance (CGST Act Section 16(2)(aa) & Rule 36(4)),GST Input Tax Credit Reconciliation (GSTR-2B vs Purchase Register),jitesh,lead_partner_ca,APPROVED
+WP-J504,Auditor's Responsibilities Relating to Fraud (SA 240),Manual Journal Entries & Forensic Journal Scrutiny (SA 240),jitesh,lead_partner_ca,APPROVED
+WP-M501,Statutory Trade Payables Compliance (MSMED Act Section 15 / IT Act Section 43B(h)),MSMED Act 2006 & Section 43B(h) Trade Payables Scrutiny,jitesh,lead_partner_ca,APPROVED
+WP-P503,Related Party Disclosures (Companies Act Sec 2(76) & 188 / AS 18 / Ind AS 24),Related Party Transactions Scrutiny (Section 188 / AS 18),jitesh,lead_partner_ca,APPROVED
+WP-R502,Trade Receivables & Credit Risk (SA 505 / Schedule III Division I/II),Trade Receivables Ageing Schedule & Control Account Reconciliation,jitesh,lead_partner_ca,APPROVED
+WP-T301,Tax Audit Compliance (Section 44AB),Tax Audit Form 3CD Statutory Scrutiny (Section 40A(3) & TDS),jitesh,lead_partner_ca,APPROVED
+WP-T302,Income Tax Act 1961 Section 44AB & Form 3CD,Tax Audit Form 3CD Matrix & Form FORM_3CA Certification,jitesh,lead_partner_ca,APPROVED

@@ -193,12 +193,12 @@ class StatutoryClauseAudit(models.Model):
     evidence_status = models.CharField(
         max_length=30,
         choices=[
-            ('AVAILABLE', 'Evidence Verified'),
+            ('AVAILABLE', 'Available for Auditor Review'),
             ('PARTIAL', 'Partial / Review Required'),
             ('PENDING_DOCS', 'Pending Documentation'),
             ('MISSING', 'Missing / Blocked')
         ],
-        default='AVAILABLE'
+        default='MISSING'
     )
     compliance_status = models.CharField(
         max_length=30,
@@ -212,7 +212,7 @@ class StatutoryClauseAudit(models.Model):
             ('NON_COMPLIANT', 'Non-Compliant - Disallowed'),
             ('EXEMPT', 'Exempt / Not Applicable')
         ],
-        default='COMPLIANT'
+        default='REVIEW_REQUIRED'
     )
     auditor_remarks = models.TextField(blank=True)
     statutory_citation = models.CharField(max_length=255, blank=True)

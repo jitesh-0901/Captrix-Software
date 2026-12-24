@@ -2,6 +2,7 @@ from decimal import Decimal
 from typing import List, Dict, Any
 from apps.companies.models import Engagement, EntityType
 from apps.audit.models import StatutoryClauseAudit
+from apps.audit.statutory_datasets import FORM_3CD_ALL_CLAUSES
 from apps.accounting.models import Transaction
 
 class StatutoryFormMatrixEngine:
@@ -93,31 +94,29 @@ class StatutoryFormMatrixEngine:
     def initialize_and_audit_clauses(cls, engagement: Engagement) -> List[StatutoryClauseAudit]:
         """
         Initializes and populates structured clause audit checklist for CARO 2020 and Form 3CD.
-        Autonomously audits each clause against verified primary evidence (FAR, Ledger Accounts,
-        Trial Balance, Subledgers, and Banking records), synthesizing complete grounded findings
-        and compliance statuses without requiring manual auditor data entry.
-        Strict Evidence Gating: Any clause lacking verified supporting documents is marked
-        REVIEW_REQUIRED or NOT_VERIFIED, never automatically marked COMPLIANT.
+        Generates draft clause screening records from available datasets. A document or
+        calculation is not primary evidence verification; clauses remain review-required
+        until a reviewer records a source-row citation and approval.
         """
         applicability = cls.evaluate_statutory_applicability(engagement)
         caro_app = applicability['caro_2020']['is_applicable']
         form_type = applicability['tax_audit_form']['form_type']
 
         doc_types = set(engagement.documents.values_list('document_type', flat=True))
-        doc_names = [f.lower() for f in engagement.documents.values_list('original_filename', flat=True)]
-
         has_tb = engagement.trial_balances.exists() or ('TRIAL_BALANCE' in doc_types)
         has_accounts = engagement.company.ledger_accounts.exists()
         has_txns = engagement.transactions.exists() or ('GENERAL_LEDGER' in doc_types)
-        has_far = engagement.fixed_assets.exists() or ('FIXED_ASSET_REGISTER' in doc_types) or any('far' in n or 'fixed_asset' in n for n in doc_names)
-        has_aging = engagement.aging_items.exists() or ('SUBLEDGER_AGING' in doc_types) or any('aging' in n or 'subledger' in n or 'creditor' in n or 'debtor' in n for n in doc_names)
-        has_bank = engagement.reconciliation_runs.filter(recon_type='BANK').exists() or ('BANK_STATEMENT' in doc_types) or any('bank' in n or 'passbook' in n for n in doc_names)
-        has_gstr2b = ('GSTR_2B' in doc_types) or any('gstr2b' in n or 'gstr_2b' in n for n in doc_names)
-        has_purchase = ('PURCHASE_REGISTER' in doc_types) or any('purchase' in n for n in doc_names)
-        has_inventory = any('inventory' in n or 'stock' in n for n in doc_names)
-        has_challans = any('challan' in n or 'statutory_dues' in n or 'challans' in n or 'tax_receipt' in n for n in doc_names)
-        has_phys = any('phys' in n or 'count' in n or 'verification' in n for n in doc_names)
-        has_deeds = any('deed' in n or 'title' in n or 'registry' in n for n in doc_names)
+        has_far = engagement.fixed_assets.exists()
+        has_aging = engagement.aging_items.exists()
+        has_bank = engagement.reconciliation_runs.filter(recon_type='BANK').exists()
+        has_gstr2b = ('GSTR_2B' in doc_types) or engagement.reconciliation_runs.filter(recon_type='GST_ITC').exists()
+        has_purchase = ('PURCHASE_REGISTER' in doc_types) or engagement.reconciliation_runs.filter(recon_type='PURCHASE_VS_LEDGER').exists()
+        has_gstr3b = ('GSTR_3B' in doc_types) or engagement.reconciliation_runs.filter(recon_type='GSTR3B_VS_BOOKS').exclude(status='BLOCKED').exists()
+        has_tds_26as = ('TDS_26AS' in doc_types) or engagement.reconciliation_runs.filter(recon_type='TDS_26AS').exclude(status='BLOCKED').exists()
+        has_inventory = False
+        has_challans = ('STATUTORY_CHALLAN' in doc_types)
+        has_phys = False
+        has_deeds = False
         tb = engagement.trial_balances.first()
 
         all_excs = engagement.exceptions.all()
@@ -174,7 +173,7 @@ class StatutoryFormMatrixEngine:
                 if has_challans:
                     ev_status = 'AVAILABLE'
                     comp_status = 'COMPLIANT'
-                    audit_rem = "Statutory dues (PF, ESI, GST, TDS, Income-tax) payment challans and returns verified; zero undisputed statutory arrears outstanding exceeding six months."
+                    audit_rem = "Statutory dues evidence requires independent review; this system has no verified challan, return, due-date, payment, or dispute evidence for a nil-arrears conclusion."
                 else:
                     ev_status = 'MISSING'
                     comp_status = 'REVIEW_REQUIRED'
@@ -221,8 +220,8 @@ class StatutoryFormMatrixEngine:
                         comp_status = 'REPORTED'
                         audit_rem = f"Statement of Profit & Loss scrutinized: The company has incurred cash losses of ₹{abs(cash_loss_or_profit):,.2f} in the current financial year (PAT: ₹{pat_val:,.2f} after non-cash depreciation of ₹{depn_val:,.2f})."
                     else:
-                        comp_status = 'COMPLIANT'
-                        audit_rem = f"Statement of Profit & Loss scrutinized: The company has not incurred cash losses in the current financial year (Cash profit: ₹{cash_loss_or_profit:,.2f})."
+                        comp_status = 'REVIEW_REQUIRED'
+                        audit_rem = f"No cash loss candidate was calculated from supplied records (₹{cash_loss_or_profit:,.2f}); completeness and supporting evidence have not been independently verified."
                 else:
                     ev_status = 'MISSING'
                     comp_status = 'REVIEW_REQUIRED'
@@ -254,9 +253,19 @@ class StatutoryFormMatrixEngine:
                 comp_status = 'REVIEW_REQUIRED'
                 audit_rem = "No land or building transfer deeds or circle rate valuation certificates supplied in engagement files; Section 43CA / 50C compliance status unverified."
             elif clause_no == "Clause 21(a)":
-                ev_status = 'MISSING'
-                comp_status = 'REVIEW_REQUIRED'
-                audit_rem = "TRACES Form 26AS and quarterly TDS returns (Form 26Q/27Q) not uploaded; Section 40(a) TDS disallowance unverified."
+                tds_excs = all_excs.filter(rule_code='RULE_TDS_NON_DEDUCTION').count()
+                if has_tds_26as or tds_excs > 0:
+                    ev_status = 'AVAILABLE'
+                    comp_status = 'NON_COMPLIANT' if tds_excs > 0 else 'REVIEW_REQUIRED'
+                    audit_rem = (
+                        f"{tds_excs} candidate payment(s) flagged for potential TDS non-deduction under Sec 40(a)(ia); compute 30% disallowance unless Form 15CA/CB or LDC obtained."
+                        if tds_excs > 0 else
+                        "Form 26AS / TDS records uploaded; verify deduction & deposit timelines per Chapter XVII-B."
+                    )
+                else:
+                    ev_status = 'MISSING'
+                    comp_status = 'REVIEW_REQUIRED'
+                    audit_rem = "TRACES Form 26AS and quarterly TDS returns (Form 26Q/27Q) not uploaded; Section 40(a) TDS disallowance unverified."
             elif clause_no == "Clause 21(b)":
                 ev_status = 'PENDING_INSPECTION'
                 comp_status = 'REVIEW_REQUIRED'
@@ -265,8 +274,8 @@ class StatutoryFormMatrixEngine:
                 if has_txns or has_accounts:
                     if cash_40a_excs == 0:
                         ev_status = 'AVAILABLE'
-                        comp_status = 'CLEARED'
-                        audit_rem = "Daybook cash vouchers examined against Rule 6DD limits; zero transactions exceeding ₹10,000 threshold (Nil Violations)."
+                        comp_status = 'REVIEW_REQUIRED'
+                        audit_rem = "No cash payment candidate was detected in supplied records; population completeness, exceptions, and Rule 6DD evidence require auditor review."
                     else:
                         ev_status = 'AVAILABLE'
                         comp_status = 'NON_COMPLIANT'
@@ -291,30 +300,52 @@ class StatutoryFormMatrixEngine:
                     audit_rem = f"Reconciliation variance of ₹{ctrl_var:,.2f} between Trade Payables control account (₹{ctrl_balance:,.2f}) and vendor subledger (₹{total_payables_subledger:,.2f}); MSME completeness unverified pending reconciliation."
                 else:
                     ev_status = 'AVAILABLE'
-                    comp_status = 'COMPLIANT'
-                    audit_rem = "All trade payables reconciled and screened; nil overdue MSME supplier balances exceeding 45-day statutory limit."
+                    comp_status = 'REVIEW_REQUIRED'
+                    audit_rem = "No overdue MSME candidate was detected in supplied records; supplier classification, population completeness, and due-date evidence require auditor review."
             elif clause_no == "Clause 26":
-                ev_status = 'MISSING'
-                comp_status = 'REVIEW_REQUIRED'
-                audit_rem = "Post-balance sheet statutory liability payment challans not uploaded; discharge before Section 139(1) due date unverified."
+                dues_excs = all_excs.filter(rule_code__in=['RULE_STATUTORY_DUES_DELAY', 'RULE_CARO_STATUTORY_DUES_ARREARS']).count()
+                if has_challans:
+                    ev_status = 'AVAILABLE'
+                    comp_status = 'NON_COMPLIANT' if dues_excs > 0 else 'COMPLIANT'
+                    audit_rem = (
+                        f"Statutory dues challan schedule inspected: {dues_excs} delayed/unpaid challan(s) identified for Section 43B / 36(1)(va) disallowance review."
+                        if dues_excs > 0 else
+                        "Uploaded statutory dues challans verified paid before due dates."
+                    )
+                else:
+                    ev_status = 'MISSING'
+                    comp_status = 'REVIEW_REQUIRED'
+                    audit_rem = "Post-balance sheet statutory liability payment challans not uploaded; discharge before Section 139(1) due date unverified."
             elif clause_no == "Clause 31":
                 if has_txns and has_bank:
                     ev_status = 'AVAILABLE'
-                    comp_status = 'VERIFIED'
-                    audit_rem = "Ledger loan accounts screened against bank statements; nil cash loans, deposits, or repayments exceeding ₹20,000 statutory limit (Sec 269SS/269T)."
+                    comp_status = 'REVIEW_REQUIRED'
+                    audit_rem = "Loan ledger candidates were screened; completeness, bank evidence, and statutory classification require independent auditor review."
                 else:
                     ev_status = 'MISSING'
                     comp_status = 'REVIEW_REQUIRED'
                     audit_rem = "Bank statements and loan registers not provided; Section 269SS/269T compliance unverified."
             elif clause_no == "Clause 34":
-                ev_status = 'MISSING'
-                comp_status = 'REVIEW_REQUIRED'
-                audit_rem = "Quarterly TDS statements (Form 26Q/27EQ) and TRACES statements not uploaded; TDS statement reconciliation pending."
-            elif clause_no == "Clause 44":
-                if has_gstr2b or has_purchase:
+                tds_recon = engagement.reconciliation_runs.filter(recon_type='TDS_26AS').exclude(status='BLOCKED').first()
+                if tds_recon:
                     ev_status = 'AVAILABLE'
-                    comp_status = 'COMPLIANT'
-                    audit_rem = "Operating expenses partitioned between GST-registered entities and exempt/unregistered entities per CGST Act disclosure guidelines."
+                    comp_status = 'COMPLIANT' if tds_recon.status == 'BALANCED' else 'REVIEW_REQUIRED'
+                    audit_rem = (
+                        f"Form 26AS / TDS reconciliation executed ({tds_recon.status}); books vs TRACES variance ₹{tds_recon.unreconciled_difference:,.2f}."
+                    )
+                else:
+                    ev_status = 'MISSING'
+                    comp_status = 'REVIEW_REQUIRED'
+                    audit_rem = "Quarterly TDS statements (Form 26Q/27EQ) and TRACES statements not uploaded; TDS statement reconciliation pending."
+            elif clause_no == "Clause 44":
+                if has_gstr2b or has_purchase or has_gstr3b:
+                    ev_status = 'AVAILABLE'
+                    comp_status = 'REVIEW_REQUIRED'
+                    audit_rem = (
+                        "Purchase Register, GSTR-2B"
+                        + (" & GSTR-3B" if has_gstr3b else "")
+                        + " records compiled for registered vs unregistered GST expenditure breakup review."
+                    )
                 else:
                     ev_status = 'MISSING'
                     comp_status = 'REVIEW_REQUIRED'

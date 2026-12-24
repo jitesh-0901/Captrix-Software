@@ -247,8 +247,8 @@ class WorkpaperDraftingService:
                     f"Unreconciled variance: ₹{brs_var}."
                 ),
                 'exceptions_noted': "Direct bank debits unrecorded in cashbook require adjusting journal entry." if brs_var != '0.00' or brs_summary.get('direct_debits_by_bank') != '0.00' else "None.",
-                'proposed_conclusion': "Bank balances are fairly stated in all material respects subject to AJE for bank charges." if brs_balanced else "Reconciliation review required by Senior CA.",
-                'status': WorkpaperStatus.READY_FOR_REVIEW if brs_balanced else WorkpaperStatus.REVIEW_REQUIRED
+                'proposed_conclusion': "Arithmetic reconciliation status is balanced; bank confirmation, statement completeness, and supporting evidence require auditor review." if brs_balanced else "Reconciliation review required by Senior CA.",
+                'status': WorkpaperStatus.REVIEW_REQUIRED
             }
         )
         drafted.append(wp_a101)
@@ -274,7 +274,7 @@ class WorkpaperDraftingService:
                     f"Roll-forward discrepancies identified: {rollforward_excs.count()}."
                 ),
                 'exceptions_noted': f"{rollforward_excs.count()} roll-forward discrepancies noted." if rollforward_excs.exists() else "No arithmetic differences identified.",
-                'proposed_conclusion': "Trial balance is mathematically accurate and in double-entry equilibrium." if tb_balanced else "Material trial balance variance detected. Fails closed.",
+                'proposed_conclusion': "Debits equal credits arithmetically; account mappings, completeness, and supporting evidence remain subject to review." if tb_balanced else "Material trial balance variance detected. Fails closed.",
                 'status': WorkpaperStatus.READY_FOR_REVIEW if (tb_balanced and not rollforward_excs.exists()) else WorkpaperStatus.REVIEW_REQUIRED
             }
         )
@@ -283,14 +283,19 @@ class WorkpaperDraftingService:
         # 3. WP-B201: Revenue Recognition & Period-End Cut-off Testing
         cutoff_exec = ProcedureExecution.objects.filter(engagement=engagement, procedure__code='PROC-CUTOFF-01').first()
         cutoff_excs = ExceptionItem.objects.filter(engagement=engagement, category='CUT_OFF')
-        uploaded_doc_records = list(engagement.documents.values('document_type', 'original_filename', 'status'))
-        verified_fn = [str(d.get('original_filename', '')).lower() for d in uploaded_doc_records if str(d.get('status', '')).upper() == 'VERIFIED']
-        verified_tp = {str(d.get('document_type', '')).upper() for d in uploaded_doc_records if str(d.get('status', '')).upper() == 'VERIFIED'}
-        has_gstr1 = any('gstr-1' in f or 'gstr1' in f for f in verified_fn)
-        has_sales_reg = ('SALES_REGISTER' in verified_tp) or any('sales' in f for f in verified_fn)
-        has_rev_ev = has_gstr1 or has_sales_reg
+        verified_rev_docs = set(
+            engagement.documents.filter(status__in=['VERIFIED', 'INGESTED']).values_list('document_type', flat=True)
+        )
+        has_gstr1_or_sr = ('GSTR_1' in verified_rev_docs) or ('SALES_REGISTER' in verified_rev_docs)
+        has_eway_doc = ('EWAY_BILL' in verified_rev_docs)
+        gstr1_recon = ReconciliationRun.objects.filter(engagement=engagement, recon_type='GSTR1_VS_BOOKS').first()
+        sales_recon = ReconciliationRun.objects.filter(engagement=engagement, recon_type='SALES_VS_LEDGER').first()
+        rev_reconciled = bool(
+            (gstr1_recon and gstr1_recon.status == 'BALANCED')
+            or (sales_recon and sales_recon.status == 'BALANCED')
+        )
 
-        if not has_rev_ev:
+        if not has_gstr1_or_sr:
             wp_b201_conclusion = "Substantive revenue verification cannot be concluded: Outward GST returns (GSTR-1) and sales register evidence are missing. Physical invoice and logistics inspection required."
             wp_b201_status = WorkpaperStatus.REVIEW_REQUIRED
             wp_b201_excs = "Required outward tax returns (GSTR-1) or sales registers missing from uploaded documentation."
@@ -299,9 +304,14 @@ class WorkpaperDraftingService:
             wp_b201_status = WorkpaperStatus.REVIEW_REQUIRED
             wp_b201_excs = f"{cutoff_excs.count()} observations under review."
         else:
-            wp_b201_conclusion = "Revenue recognized in the appropriate accounting period in conformity with Ind AS 115."
-            wp_b201_status = WorkpaperStatus.READY_FOR_REVIEW
-            wp_b201_excs = "No cut-off errors identified."
+            eway_txt = " & E-Way Bill logistics" if has_eway_doc else ""
+            wp_b201_conclusion = (
+                f"Source outward GST returns (GSTR-1 / Sales Register{eway_txt}) received and reconciled against Sales ledgers; pending independent Partner sign-off."
+                if rev_reconciled else
+                f"Outward revenue schedules received{eway_txt}; substantive corroboration against Sales ledgers and Partner sign-off pending."
+            )
+            wp_b201_status = WorkpaperStatus.READY_FOR_REVIEW if (rev_reconciled and has_eway_doc) else WorkpaperStatus.REVIEW_REQUIRED
+            wp_b201_excs = "No year-end cut-off exceptions noted; awaiting Partner approval."
 
         wp_b201, _ = Workpaper.objects.update_or_create(
             engagement=engagement,
@@ -312,7 +322,11 @@ class WorkpaperDraftingService:
                 'audit_objective': "Test for premature revenue recognition and cut-off violations within ±5 days of March 31.",
                 'scope_and_coverage': f"Tested {cutoff_exec.tested_records_count if cutoff_exec else 0} transactions exceeding threshold around year-end.",
                 'testing_methodology': "Inspection of delivery milestone sign-offs, customer acceptances, and invoice dates.",
-                'results_summary': f"Tested transactions around year-end. {cutoff_excs.count()} high-value cut-off observations noted. Outward tax returns evidence: {'AVAILABLE' if has_rev_ev else 'MISSING'}.",
+                'results_summary': (
+                    f"GSTR-1/Sales Register & E-Way Bill corroboration reconciled ({cutoff_excs.count()} cut-off exceptions)."
+                    if has_gstr1_or_sr and rev_reconciled else
+                    f"Scanned transactions around year-end. {cutoff_excs.count()} high-value cut-off observations noted. Substantive source evidence inspection: {'PENDING PARTNER REVIEW' if has_gstr1_or_sr else 'NOT PERFORMED'}."
+                ),
                 'exceptions_noted': wp_b201_excs,
                 'proposed_conclusion': wp_b201_conclusion,
                 'status': wp_b201_status
@@ -331,9 +345,12 @@ class WorkpaperDraftingService:
         if variance_cross > 0 or blocked_cross > 0:
             wp_b202_conclusion = f"{variance_cross} variance(s) and {blocked_cross} blocked reconciliation(s) identified. Subledger corroboration incomplete."
             wp_b202_status = WorkpaperStatus.REVIEW_REQUIRED
-        else:
-            wp_b202_conclusion = "General ledger accounts are corroborated by supporting registers where provided."
+        elif balanced_cross > 0:
+            wp_b202_conclusion = f"All {balanced_cross} cross-document reconciliations balanced with zero variance against control accounts; pending independent Partner sign-off."
             wp_b202_status = WorkpaperStatus.READY_FOR_REVIEW
+        else:
+            wp_b202_conclusion = "Cross-document corroboration is not established; required supporting registers and auditor review are pending."
+            wp_b202_status = WorkpaperStatus.REVIEW_REQUIRED
 
         wp_b202, _ = Workpaper.objects.update_or_create(
             engagement=engagement,
@@ -416,6 +433,13 @@ class WorkpaperDraftingService:
         dup_fa_count = fa_items.filter(is_duplicate_candidate=True).count()
         fa_dep_excs = ExceptionItem.objects.filter(engagement=engagement, rule_code__in=['RULE_FAR_DUPLICATE_ASSET', 'RULE_DEPRECIATION_VARIANCE'])
 
+        fa_incomplete_excs = ExceptionItem.objects.filter(engagement=engagement, rule_code='RULE_FAR_INPUT_INCOMPLETE').exists()
+        wp_f501_conclusion = (
+            "Depreciation calculations are provisional. Confirm source inputs, applicable framework, useful lives, residual values, period of use, and supporting invoices before concluding."
+            if fa_incomplete_excs or fa_count == 0 else
+            "Dual depreciation recalculated from explicit FAR inputs under Companies Act Schedule II and IT Act Section 32; physical verification and Partner sign-off pending."
+        )
+
         wp_f501, _ = Workpaper.objects.update_or_create(
             engagement=engagement,
             wp_reference="WP-F501",
@@ -432,8 +456,8 @@ class WorkpaperDraftingService:
                     f"Potential duplicate candidates: {dup_fa_count}."
                 ),
                 'exceptions_noted': f"{fa_dep_excs.count()} exceptions noted." if fa_dep_excs.exists() else "No material depreciation variances or duplicate capitalizations noted.",
-                'proposed_conclusion': "Fixed assets and depreciation are fairly stated in accordance with Schedule II and Section 32." if not fa_dep_excs.exists() else "FAR audit complete with observations requiring adjusting entries.",
-                'status': WorkpaperStatus.REVIEW_REQUIRED if fa_dep_excs.exists() else WorkpaperStatus.READY_FOR_REVIEW
+                'proposed_conclusion': wp_f501_conclusion,
+                'status': WorkpaperStatus.REVIEW_REQUIRED if (fa_dep_excs.exists() or fa_incomplete_excs) else WorkpaperStatus.READY_FOR_REVIEW
             }
         )
         drafted.append(wp_f501)

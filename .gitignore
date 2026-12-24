@@ -37,4 +37,7 @@ Thumbs.db
 
 # Environment & Secrets
 .env
+.env.*
+!.env.production.example
 *.local
+.local-run/

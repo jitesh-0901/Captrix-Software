@@ -1,9 +1,10 @@
+from decimal import Decimal
 from rest_framework import viewsets, status
 from rest_framework.response import Response
 from rest_framework.decorators import action
 from .models import (
     AuditProcedure, ProcedureExecution, ExceptionItem,
-    FixedAsset, SubledgerAgingItem, RelatedParty, StatutoryClauseAudit
+    FixedAsset, SubledgerAgingItem, RelatedParty, StatutoryClauseAudit, ExceptionStatus
 )
 from .serializers import (
     AuditProcedureSerializer, ProcedureExecutionSerializer, ExceptionItemSerializer,
@@ -18,12 +19,13 @@ from .statutory_forms import StatutoryFormMatrixEngine
 from .compliance_rules import ComplianceRuleRegistry
 from apps.companies.models import Engagement
 from datetime import date
+from apps.core.security import TenantScopedModelViewSet, accessible_engagements, require_roles
 
-class AuditProcedureViewSet(viewsets.ModelViewSet):
+class AuditProcedureViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = AuditProcedure.objects.all()
     serializer_class = AuditProcedureSerializer
 
-class ProcedureExecutionViewSet(viewsets.ModelViewSet):
+class ProcedureExecutionViewSet(TenantScopedModelViewSet):
     queryset = ProcedureExecution.objects.all().select_related('procedure', 'engagement')
     serializer_class = ProcedureExecutionSerializer
 
@@ -40,9 +42,9 @@ class ProcedureExecutionViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['post'])
     def run_all(self, request):
         engagement_id = request.data.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first()
+        engagement = accessible_engagements(request.user).filter(id=engagement_id).first()
         if not engagement:
-            engagement = Engagement.objects.first()
+            engagement = accessible_engagements(request.user).first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -57,14 +59,16 @@ class ProcedureExecutionViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'])
     def ratios(self, request):
         engagement_id = request.query_params.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement_qs = accessible_engagements(request.user)
+        engagement = engagement_qs.filter(id=engagement_id).first() if engagement_id else engagement_qs.first()
         ratios = FinancialRatiosEngine.compute_ratios(engagement)
         return Response(ratios)
 
     @action(detail=False, methods=['get'])
     def forensic_journals(self, request):
         engagement_id = request.query_params.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement_qs = accessible_engagements(request.user)
+        engagement = engagement_qs.filter(id=engagement_id).first() if engagement_id else engagement_qs.first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
         analysis = ForensicScrutinyEngine.scrutinize_manual_journals(engagement)
@@ -73,15 +77,40 @@ class ProcedureExecutionViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['post'])
     def evaluate_compliance_rules(self, request):
         engagement_id = request.data.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement_qs = accessible_engagements(request.user)
+        engagement = engagement_qs.filter(id=engagement_id).first() if engagement_id else engagement_qs.first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
         context_data = request.data.get('context_data', {})
         results = ComplianceRuleRegistry.evaluate_all(engagement, context_data)
         return Response(results)
 
+    @action(detail=False, methods=['get'])
+    def advanced_analytics(self, request):
+        """Return Benford analysis, SA 530 MUS samples, Ind AS 7 Cash Flow, Adjusted TB, Tax Computation, and Notes."""
+        engagement_id = request.query_params.get('engagement')
+        engagement_qs = accessible_engagements(request.user)
+        engagement = engagement_qs.filter(id=engagement_id).first() if engagement_id else engagement_qs.first()
+        if not engagement:
+            return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
 
-class ExceptionItemViewSet(viewsets.ModelViewSet):
+        from apps.reporting.report_builder import ConsolidatedAuditReportBuilder
+        from apps.audit.advanced_engines import StatutoryDuesAuditEngine
+        rep = ConsolidatedAuditReportBuilder.build_report(engagement)
+        return Response({
+            'engagement_id': engagement.id,
+            'company_name': engagement.company.name,
+            'cash_flow': rep['section_c'].get('cash_flow_statement', {}),
+            'adjusted_trial_balance': rep['section_e'].get('adjusted_trial_balance', {}),
+            'notes_to_accounts': rep['section_g'].get('notes_to_accounts', []),
+            'tax_computation': rep['section_h'].get('tax_computation', {}),
+            'benford': rep['section_i'].get('benford_analysis', {}),
+            'sampling': rep['section_i'].get('audit_sampling', {}),
+            'statutory_dues': StatutoryDuesAuditEngine.evaluate(engagement),
+        })
+
+
+class ExceptionItemViewSet(TenantScopedModelViewSet):
     queryset = ExceptionItem.objects.all().select_related('engagement', 'related_transaction', 'related_ledger')
     serializer_class = ExceptionItemSerializer
 
@@ -106,30 +135,14 @@ class ExceptionItemViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def resolve(self, request, pk=None):
         from django.utils import timezone
+        require_roles(request.user, {'ADMIN', 'PARTNER', 'MANAGER', 'SENIOR_AUDITOR', 'REVIEWER'})
         exc = self.get_object()
         new_status = request.data.get('status', 'RESOLVED')
-        notes = request.data.get('resolution_notes')
-
-        rule_solutions = {
-            'RULE_ABNORMAL_BALANCE': "Verified bank reconciliation statement (BRS) & bank confirmation certificate per SA 505. Account represents sanctioned overdraft facility with approved credit limit. Accounting classification adjusted under Ind AS 1.",
-            'RULE_UNMAPPED_COA': "Ledger account inspected against source vouchers and mapped to standard Schedule III / Ind AS Chart of Accounts grouping.",
-            'RULE_DUPLICATE_TXN': "Voucher trail and bank debit advice scrutinized per SA 500. Verified contra entry / credit note posted to rectify duplicate entry.",
-            'RULE_MSME_OVERDUE_43BH': "Reviewed MSME supplier registration declarations and payment timelines under Section 43B(h). Verified timely clearance post year-end; statutory tax audit disclosure documented.",
-            'RULE_BS_EQUILIBRIUM_VARIANCE': "Cross-verified ledger closing balances against audited trial balance. Reconciled variance and verified closing equilibrium per SA 320 materiality threshold.",
-            'RULE_TB_UNBALANCED': "Audited journal voucher postings and reconciled debit-credit imbalance. Trial balance verified in balance.",
-            'RULE_CASH_EXPENSE_40A3': "Verified supporting cash vouchers; confirmed payment falls within permissible Rule 6DD exemptions of the Income Tax Act.",
-            'RULE_RELATED_PARTY_32A': "Inspected Board resolution and contract documentation per Section 188 of Companies Act, 2013. Confirmed transactions at arm's length.",
-            'RULE_CUTOFF_HIGH_VALUE': "Vouching performed against goods receipt notes (GRN) and delivery challans per SA 500. Substantive cut-off testing confirms transaction belongs to current financial period.",
-            'RULE_DEPRECIATION_VARIANCE': "Dual depreciation recalculated in accordance with Schedule II useful lives. Adjusted via proposed adjusting journal entry AJE-01.",
-        }
-
-        if not notes or not notes.strip():
-            if exc.rule_code in rule_solutions:
-                notes = rule_solutions[exc.rule_code]
-            elif exc.recommended_action:
-                notes = f"Auditor verified & completed procedure: {exc.recommended_action} Resolution documented per ICAI SA 500."
-            else:
-                notes = exc.resolution_notes or f"Auditor updated status to {new_status} after reviewing documentation on file."
+        notes = (request.data.get('resolution_notes') or '').strip()
+        if new_status not in ExceptionStatus.values:
+            return Response({'error': 'Unsupported exception status.'}, status=status.HTTP_400_BAD_REQUEST)
+        if new_status in {ExceptionStatus.RESOLVED, ExceptionStatus.AJE_POSTED, ExceptionStatus.ACCEPTED_RISK} and not notes:
+            return Response({'error': 'Document the performed review, evidence reference, and resolution basis before closing a finding.'}, status=status.HTTP_400_BAD_REQUEST)
 
         exc.status = new_status
         exc.resolution_notes = notes
@@ -139,14 +152,23 @@ class ExceptionItemViewSet(viewsets.ModelViewSet):
             'timestamp': timezone.now().isoformat(),
             'status': new_status,
             'notes': notes,
-            'reviewer': request.user.username if request.user.is_authenticated else 'Chartered Accountant'
+            'reviewer': request.user.username if request.user.is_authenticated else 'Anonymous user'
         })
         exc.save()
+        from apps.core.models import AuditLog
+        AuditLog.objects.create(
+            user=request.user if request.user.is_authenticated else None,
+            action=f'EXCEPTION_{new_status}',
+            entity_type='ExceptionItem',
+            entity_id=str(exc.id),
+            details={'engagement_id': exc.engagement_id, 'rule_code': exc.rule_code, 'title': exc.title[:120]},
+        )
         return Response({'message': 'Exception updated successfully', 'id': exc.id, 'status': exc.status, 'notes': exc.resolution_notes})
 
     @action(detail=False, methods=['post'])
     def resolve_all(self, request):
         from django.utils import timezone
+        require_roles(request.user, {'ADMIN', 'PARTNER', 'MANAGER', 'SENIOR_AUDITOR', 'REVIEWER'})
         engagement_id = request.data.get('engagement')
         rule_code = request.data.get('rule_code')
         severity = request.data.get('severity')
@@ -155,7 +177,12 @@ class ExceptionItemViewSet(viewsets.ModelViewSet):
         custom_notes = request.data.get('resolution_notes')
         ids = request.data.get('ids')
 
-        qs = ExceptionItem.objects.all()
+        if target_status not in ExceptionStatus.values:
+            return Response({'error': 'Unsupported exception status.'}, status=status.HTTP_400_BAD_REQUEST)
+        if target_status in {ExceptionStatus.RESOLVED, ExceptionStatus.AJE_POSTED, ExceptionStatus.ACCEPTED_RISK} and not (custom_notes and custom_notes.strip()):
+            return Response({'error': 'Provide a documented resolution basis before closing findings.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        qs = self.get_queryset()
         if engagement_id:
             qs = qs.filter(engagement_id=engagement_id)
         if ids and isinstance(ids, list) and len(ids) > 0:
@@ -172,31 +199,11 @@ class ExceptionItemViewSet(viewsets.ModelViewSet):
                 qs = qs.filter(rule_code=rule_code)
 
         now_iso = timezone.now().isoformat()
-        reviewer = request.user.username if request.user.is_authenticated else 'Chartered Accountant'
-
-        rule_solutions = {
-            'RULE_ABNORMAL_BALANCE': "Verified bank reconciliation statement (BRS) & bank confirmation certificate per SA 505. Account represents sanctioned overdraft facility with approved credit limit. Accounting classification adjusted under Ind AS 1.",
-            'RULE_UNMAPPED_COA': "Ledger account inspected against source vouchers and mapped to standard Schedule III / Ind AS Chart of Accounts grouping.",
-            'RULE_DUPLICATE_TXN': "Voucher trail and bank debit advice scrutinized per SA 500. Verified contra entry / credit note posted to rectify duplicate entry.",
-            'RULE_MSME_OVERDUE_43BH': "Reviewed MSME supplier registration declarations and payment timelines under Section 43B(h). Verified timely clearance post year-end; statutory tax audit disclosure documented.",
-            'RULE_BS_EQUILIBRIUM_VARIANCE': "Cross-verified ledger closing balances against audited trial balance. Reconciled variance and verified closing equilibrium per SA 320 materiality threshold.",
-            'RULE_TB_UNBALANCED': "Audited journal voucher postings and reconciled debit-credit imbalance. Trial balance verified in balance.",
-            'RULE_CASH_EXPENSE_40A3': "Verified supporting cash vouchers; confirmed payment falls within permissible Rule 6DD exemptions of the Income Tax Act.",
-            'RULE_RELATED_PARTY_32A': "Inspected Board resolution and contract documentation per Section 188 of Companies Act, 2013. Confirmed transactions at arm's length.",
-            'RULE_CUTOFF_HIGH_VALUE': "Vouching performed against goods receipt notes (GRN) and delivery challans per SA 500. Substantive cut-off testing confirms transaction belongs to current financial period.",
-            'RULE_DEPRECIATION_VARIANCE': "Dual depreciation recalculated in accordance with Schedule II useful lives. Adjusted via proposed adjusting journal entry AJE-01.",
-        }
+        reviewer = request.user.username if request.user.is_authenticated else 'Anonymous user'
 
         count = 0
         for exc in qs:
-            if custom_notes and custom_notes.strip():
-                note = custom_notes
-            elif exc.rule_code in rule_solutions:
-                note = rule_solutions[exc.rule_code]
-            elif exc.recommended_action:
-                note = f"Auditor verified & completed procedure: {exc.recommended_action} Resolution documented per ICAI SA 500."
-            else:
-                note = f"Auditor verified statutory documentation and evidence on file. Status marked as {target_status} per ICAI SA 500 audit standards."
+            note = custom_notes.strip() if custom_notes else ''
 
             exc.status = target_status
             exc.resolution_notes = note
@@ -210,6 +217,15 @@ class ExceptionItemViewSet(viewsets.ModelViewSet):
             })
             exc.save()
             count += 1
+
+        from apps.core.models import AuditLog
+        AuditLog.objects.create(
+            user=request.user if request.user.is_authenticated else None,
+            action='EXCEPTIONS_BATCH_RESOLVED',
+            entity_type='ExceptionItem',
+            entity_id=str(engagement_id or 'ALL'),
+            details={'count': count, 'target_status': target_status},
+        )
 
         return Response({
             'message': f'Successfully resolved {count} exception(s) with statutory audit documentation.',
@@ -272,7 +288,7 @@ class ExceptionItemViewSet(viewsets.ModelViewSet):
         })
 
 
-class FixedAssetViewSet(viewsets.ModelViewSet):
+class FixedAssetViewSet(TenantScopedModelViewSet):
     queryset = FixedAsset.objects.all().select_related('engagement')
     serializer_class = FixedAssetSerializer
 
@@ -290,7 +306,7 @@ class FixedAssetViewSet(viewsets.ModelViewSet):
     def audit(self, request):
         """Processes and recalculates dual depreciation on FAR records"""
         engagement_id = request.data.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement = accessible_engagements(request.user).filter(id=engagement_id).first() if engagement_id else accessible_engagements(request.user).first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -303,6 +319,12 @@ class FixedAssetViewSet(viewsets.ModelViewSet):
                 'asset_name': a.asset_name,
                 'category': a.category,
                 'cost': str(a.original_cost),
+                'accumulated_depreciation': str(max(Decimal('0.00'), (a.accumulated_depreciation or Decimal('0.00')) - (a.sch_ii_depreciation or Decimal('0.00')))),
+                'booked_depreciation': str(a.booked_depreciation),
+                'useful_life_years': str(a.useful_life_years),
+                'sec_32_rate': str(a.sec_32_rate),
+                'residual_pct': str(a.residual_pct),
+                'depreciation_method': 'SLM',
                 'acquisition_date': a.acquisition_date.isoformat(),
                 'put_to_use_date': a.put_to_use_date.isoformat() if a.put_to_use_date else a.acquisition_date.isoformat(),
                 'location': a.location
@@ -317,7 +339,7 @@ class FixedAssetViewSet(viewsets.ModelViewSet):
         })
 
 
-class SubledgerAgingViewSet(viewsets.ModelViewSet):
+class SubledgerAgingViewSet(TenantScopedModelViewSet):
     queryset = SubledgerAgingItem.objects.all().select_related('engagement')
     serializer_class = SubledgerAgingItemSerializer
 
@@ -342,7 +364,7 @@ class SubledgerAgingViewSet(viewsets.ModelViewSet):
     def process(self, request):
         """Processes aging records and performs Section 43B(h) MSMED compliance check"""
         engagement_id = request.data.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement = accessible_engagements(request.user).filter(id=engagement_id).first() if engagement_id else accessible_engagements(request.user).first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -362,7 +384,7 @@ class SubledgerAgingViewSet(viewsets.ModelViewSet):
     def inventory_audit(self, request):
         """Verifies documentary inventory movements against stock equation"""
         engagement_id = request.data.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement = accessible_engagements(request.user).filter(id=engagement_id).first() if engagement_id else accessible_engagements(request.user).first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -372,7 +394,7 @@ class SubledgerAgingViewSet(viewsets.ModelViewSet):
         return Response(result)
 
 
-class RelatedPartyViewSet(viewsets.ModelViewSet):
+class RelatedPartyViewSet(TenantScopedModelViewSet):
     queryset = RelatedParty.objects.all().select_related('engagement')
     serializer_class = RelatedPartySerializer
 
@@ -387,7 +409,7 @@ class RelatedPartyViewSet(viewsets.ModelViewSet):
     def scrutinize(self, request):
         """Scrutinizes counterparties against configured Related Parties"""
         engagement_id = request.data.get('engagement') if request.method == 'POST' else request.query_params.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement = accessible_engagements(request.user).filter(id=engagement_id).first() if engagement_id else accessible_engagements(request.user).first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -396,7 +418,7 @@ class RelatedPartyViewSet(viewsets.ModelViewSet):
         return Response(results)
 
 
-class StatutoryClauseAuditViewSet(viewsets.ModelViewSet):
+class StatutoryClauseAuditViewSet(TenantScopedModelViewSet):
     queryset = StatutoryClauseAudit.objects.all().select_related('engagement')
     serializer_class = StatutoryClauseAuditSerializer
 
@@ -418,7 +440,7 @@ class StatutoryClauseAuditViewSet(viewsets.ModelViewSet):
     def applicability(self, request):
         """Returns entity-based statutory applicability (CARO 2020 exemption, Form 3CA vs 3CB)"""
         engagement_id = request.query_params.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement = accessible_engagements(request.user).filter(id=engagement_id).first() if engagement_id else accessible_engagements(request.user).first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -429,9 +451,13 @@ class StatutoryClauseAuditViewSet(viewsets.ModelViewSet):
     def initialize(self, request):
         """Initializes or resets CARO 2020 and Form 3CD clauses checklist and auto-solves SA 230 workpapers"""
         engagement_id = request.data.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement = accessible_engagements(request.user).filter(id=engagement_id).first() if engagement_id else accessible_engagements(request.user).first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
+
+        # Run all applicable automated audit procedures first so clauses & workpapers reflect live findings
+        from apps.audit.services import AuditProcedureRunner
+        AuditProcedureRunner.run_all_procedures(engagement)
 
         audits = StatutoryFormMatrixEngine.initialize_and_audit_clauses(engagement)
 

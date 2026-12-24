@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render, screen, cleanup } from '@testing-library/react';
+import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/react';
 import React from 'react';
 import { ReconciliationPage } from '../pages/ReconciliationPage';
 import { ExceptionsPage } from '../pages/ExceptionsPage';
@@ -139,7 +139,21 @@ describe('Phase 3 React Pages & Workspaces', () => {
     render(<ReconciliationPage />);
     expect(screen.getByText('Bank Reconciliation (BRS)')).toBeDefined();
     expect(screen.getByText('GST ITC (GSTR-2B vs Books)')).toBeDefined();
-    expect(screen.getByText(/Cross-Document Reconciliations/)).toBeDefined();
+    expect(screen.getByText(/Cross-Document Reconciliations \(10 Checks\)/)).toBeDefined();
+
+    // Switching to GST ITC shows truthful empty state (never hardcoded fake amounts)
+    fireEvent.click(screen.getByText('GST ITC (GSTR-2B vs Books)'));
+    await waitFor(() => {
+      expect(screen.getByText(/No GSTR-2B vs Purchase Register Reconciliation Yet/i)).toBeDefined();
+    });
+    expect(screen.queryByText(/Shree Tech Solutions/i)).toBeNull();
+
+    // Switching to Cross-Doc shows GSTR-1, GSTR-3B, and 26AS checks too
+    fireEvent.click(screen.getByText(/Cross-Document Reconciliations/));
+    await waitFor(() => {
+      expect(screen.getByText('GSTR-1 Outward Supplies vs Sales Books')).toBeDefined();
+      expect(screen.getByText('TRACES Form 26AS / AIS TDS Credits vs Books')).toBeDefined();
+    });
   });
 
   it('renders ExceptionsPage with rule codes and evidence action', async () => {

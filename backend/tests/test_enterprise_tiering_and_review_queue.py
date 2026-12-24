@@ -143,3 +143,102 @@ class EnterpriseTieringAndReviewQueueTestCase(TestCase):
         self.assertEqual(wp.status, WorkpaperStatus.APPROVED)
         self.assertTrue(wp.evidence_verified)
         self.assertEqual(wp.reviewed_by, self.partner)
+
+    def test_auto_and_manual_business_tier_ingestion_and_scope_sync(self):
+        """Verifies AUTO never corrupts Company.business_tier, syncs workflow config & materiality, and preserves manual overrides."""
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        self.client.force_authenticate(user=self.partner)
+
+        # Create a clean SME company (Turnover ₹320 Cr TB -> AUTO detects Tier 4 Enterprise)
+        auto_co = Company.objects.create(
+            name='Apex Infra Enterprises',
+            jurisdiction_code='IN',
+            functional_currency='INR',
+            entity_type=EntityType.PVT_LTD,
+            business_tier=BusinessTier.TIER_1_SMALL,
+            created_by=self.partner,
+        )
+        tb_csv_large = (
+            "Account Name,Debit,Credit\n"
+            "Equity Share Capital,0.00,500000000.00\n"
+            "Trade Payables,0.00,200000000.00\n"
+            "Infrastructure Plant & Machinery,650000000.00,0.00\n"
+            "HDFC Treasury Bank Account,650000000.00,0.00\n"
+            "Revenue from Operations,0.00,3200000000.00\n"
+            "Direct Project Expenses,2600000000.00,0.00\n"
+        )
+        tb_file_1 = SimpleUploadedFile("apex_trial_balance.csv", tb_csv_large.encode("utf-8"), content_type="text/csv")
+
+        res_auto = self.client.post(
+            "/api/ingestion/runs/",
+            {
+                "files": [tb_file_1],
+                "company": auto_co.id,
+                "fy_label": "FY 2025-26",
+                "audit_type": "STATUTORY",
+                "business_tier": "AUTO",
+            },
+            format="multipart",
+        )
+        self.assertEqual(res_auto.status_code, status.HTTP_201_CREATED)
+        auto_data = res_auto.json()
+        auto_co.refresh_from_db()
+
+        self.assertEqual(auto_co.business_tier, BusinessTier.TIER_4_ENTERPRISE)
+        self.assertIn(auto_co.business_tier, BusinessTier.values)
+        self.assertEqual(auto_data["summary_metrics"]["scale_detection_mode"], "AUTO")
+        self.assertEqual(auto_data["summary_metrics"]["business_tier"], BusinessTier.TIER_4_ENTERPRISE)
+        self.assertEqual(auto_data["summary_metrics"]["auto_detected_business_tier"], BusinessTier.TIER_4_ENTERPRISE)
+
+        eng_auto = Engagement.objects.get(company=auto_co)
+        # Auto-calibrated SA 320 materiality for Tier 4 Enterprise (0.5% of ₹320 Cr = ₹1.60 Cr)
+        self.assertEqual(eng_auto.overall_materiality, Decimal("16000000.00"))
+        wf_config = EngagementWorkflowConfig.objects.get(engagement=eng_auto)
+        wf_titles = [d["title"] for d in wf_config.required_documents]
+        self.assertIn("Internal Financial Controls (IFC) Risk Matrix", wf_titles)
+
+        # Manual override must NOT be clobbered by auto-detection
+        manual_co = Company.objects.create(
+            name='Coastal Logistics Partner',
+            jurisdiction_code='IN',
+            functional_currency='INR',
+            entity_type=EntityType.PVT_LTD,
+            business_tier=BusinessTier.TIER_3_MID,
+            created_by=self.partner,
+        )
+        tb_file_2 = SimpleUploadedFile("coastal_trial_balance.csv", tb_csv_large.encode("utf-8"), content_type="text/csv")
+
+        res_manual = self.client.post(
+            "/api/ingestion/runs/",
+            {
+                "files": [tb_file_2],
+                "company": manual_co.id,
+                "fy_label": "FY 2025-26",
+                "audit_type": "TAX",
+                "business_tier": "TIER_2_SME",
+            },
+            format="multipart",
+        )
+        self.assertEqual(res_manual.status_code, status.HTTP_201_CREATED)
+        manual_data = res_manual.json()
+        manual_co.refresh_from_db()
+
+        self.assertEqual(manual_co.business_tier, BusinessTier.TIER_2_SME)
+        self.assertEqual(manual_data["summary_metrics"]["scale_detection_mode"], "MANUAL")
+        self.assertEqual(manual_data["summary_metrics"]["business_tier"], BusinessTier.TIER_2_SME)
+        self.assertEqual(manual_data["summary_metrics"]["auto_detected_business_tier"], BusinessTier.TIER_4_ENTERPRISE)
+
+        # Invalid business_tier is rejected cleanly with 400
+        tb_file_3 = SimpleUploadedFile("invalid_tier_tb.csv", tb_csv_large.encode("utf-8"), content_type="text/csv")
+        res_bad = self.client.post(
+            "/api/ingestion/runs/",
+            {
+                "files": [tb_file_3],
+                "company": manual_co.id,
+                "fy_label": "FY 2025-26",
+                "business_tier": "INVALID_TIER",
+            },
+            format="multipart",
+        )
+        self.assertEqual(res_bad.status_code, status.HTTP_400_BAD_REQUEST)

@@ -112,24 +112,28 @@ class AuditProcedureRunner:
                     title=f"Cut-off High Value Voucher near March 31: {t.voucher_number}",
                     category="CUT_OFF",
                     severity=ExceptionSeverity.HIGH if is_out_of_period else ExceptionSeverity.LOW,
-                    status=ExceptionStatus.OPEN if is_out_of_period else ExceptionStatus.RESOLVED,
+                    # A date and amount scan identifies a sample; it does not test
+                    # invoice, delivery, receipt, or cut-off evidence.
+                    status=ExceptionStatus.OPEN if is_out_of_period else ExceptionStatus.IN_REVIEW,
                     amount_involved=amt,
                     explanation=(
                         f"Transaction of ₹{amt:,.2f} recorded on {t.date} ({acc_name}). "
-                        f"{'CRITICAL: Voucher date falls outside reporting financial year.' if is_out_of_period else 'Tested sample verified within reporting period per SA 500 / SA 330.'}"
+                        f"{'Voucher date falls outside reporting financial year.' if is_out_of_period else 'Selected for auditor cut-off testing; supporting evidence has not been inspected.'}"
                     ),
                     recommended_action="Inspect delivery challan / work completion certificate / invoice date to verify goods/services transferred before March 31.",
-                    resolution_notes="Substantive testing completed: voucher date and ledger posting confirmed within financial year per SA 500." if not is_out_of_period else "",
+                    resolution_notes="",
                     source_reference=t.source_reference or f"Vch_{t.voucher_number}"
                 )
                 exceptions.append(exc.id)
 
         execution.tested_records_count = txns.count()
-        open_exc_count = len([e for e in exceptions if ExceptionItem.objects.filter(id=e, status=ExceptionStatus.OPEN).exists()])
+        open_exc_count = ExceptionItem.objects.filter(
+            id__in=exceptions
+        ).exclude(status__in=[ExceptionStatus.RESOLVED, ExceptionStatus.AJE_POSTED]).count()
         execution.exceptions_count = len(exceptions)
-        execution.status = ProcedureStatus.PASSED_NO_EXCEPTIONS if open_exc_count == 0 else ProcedureStatus.PASSED_WITH_EXCEPTIONS
-        execution.summary_findings = f"Tested {txns.count()} transactions between {window_start} and {window_end}. {len(exceptions)} cutoff items sampled, {open_exc_count} open period-end variances."
-        execution.results_payload = {'exceptions_count': len(exceptions), 'tested_count': txns.count(), 'open_exceptions_count': open_exc_count}
+        execution.status = ProcedureStatus.REVIEW_REQUIRED if exceptions else ProcedureStatus.BLOCKED
+        execution.summary_findings = f"Scanned {txns.count()} transactions between {window_start} and {window_end}; {len(exceptions)} items require auditor evidence review. No substantive verification was performed."
+        execution.results_payload = {'exceptions_count': len(exceptions), 'scanned_count': txns.count(), 'open_exceptions_count': open_exc_count, 'substantive_testing_performed': False}
         execution.save()
         return execution
 
@@ -169,66 +173,123 @@ class AuditProcedureRunner:
 
     @staticmethod
     def execute_tds_testing(engagement, execution):
-        # Scan professional fees and contract ledgers for TDS deductions
-        txns = Transaction.objects.filter(engagement=engagement)
-        prof_fees_txns = [t for t in txns if any(k in t.ledger_account.name.lower() for k in ['legal', 'professional', 'consulting', 'contract'])]
+        from apps.audit.statutory_datasets import match_tds_section
+
+        # Scan all transactions against the inbuilt TDS Section Master (194C, 194J, 194H, 194I, 194A, 194Q, etc.)
+        txns = Transaction.objects.select_related('ledger_account').filter(engagement=engagement)
+        candidates = []
+        for t in txns:
+            sec = match_tds_section(f"{t.ledger_account.name} {t.narration or ''}")
+            if sec is None and any(k in t.ledger_account.name.lower() for k in ['legal', 'professional', 'consulting', 'contract']):
+                sec = {'section': '194J/194C', 'title': 'Professional / Contractor Payment', 'single_threshold': Decimal('30000.00'), 'annual_threshold': Decimal('30000.00'), 'rate_others': Decimal('10.00')}
+            if sec is not None:
+                candidates.append((t, sec))
 
         ExceptionItem.objects.filter(procedure_execution=execution).delete()
         exceptions = []
-        for t in prof_fees_txns:
+        for t, sec in candidates:
             amt = t.debit_amount if t.debit_amount > 0 else t.credit_amount
-            if amt > Decimal('30000.00') and 'tds' not in (t.narration or '').lower():
+            threshold = sec.get('single_threshold') or Decimal('0.00')
+            if threshold <= Decimal('0.00'):
+                threshold = sec.get('annual_threshold') or Decimal('30000.00')
+            if amt > threshold and 'tds' not in (t.narration or '').lower():
+                rate_str = f"{sec['rate_others']}%" if sec.get('rate_others') is not None else "Slab"
                 exc = ExceptionItem.objects.create(
                     engagement=engagement,
                     procedure_execution=execution,
                     related_transaction=t,
                     rule_code="RULE_TDS_NON_DEDUCTION",
-                    title=f"Potential Non-Deduction of TDS under Sec 194J/194C: {t.voucher_number}",
+                    title=f"Potential Non-Deduction of TDS under Sec {sec['section']}: {t.voucher_number}",
                     category="TAX_AUDIT_3CD",
                     severity=ExceptionSeverity.HIGH,
                     amount_involved=amt,
-                    explanation=f"Payment of ₹{amt} to '{t.counterparty or t.ledger_account.name}' exceeds ₹30,000 annual threshold without visible TDS deduction.",
+                    explanation=f"Payment of ₹{amt} to '{t.counterparty or t.ledger_account.name}' exceeds Sec {sec['section']} threshold (₹{threshold}, rate {rate_str}) without visible TDS deduction.",
                     recommended_action="Obtain Form 15CA/CB or lower deduction certificate, or compute 30% disallowance under Section 40(a)(ia).",
                     source_reference=t.source_reference or f"Vch_{t.voucher_number}"
                 )
                 exceptions.append(exc.id)
 
-        execution.tested_records_count = len(prof_fees_txns)
+        execution.tested_records_count = len(candidates)
         execution.exceptions_count = len(exceptions)
-        execution.status = ProcedureStatus.PASSED_NO_EXCEPTIONS if len(exceptions) == 0 else ProcedureStatus.PASSED_WITH_EXCEPTIONS
-        execution.summary_findings = f"Verified {len(prof_fees_txns)} contractor/professional fee transactions. {len(exceptions)} potential TDS default observations."
-        execution.results_payload = {'exceptions_count': len(exceptions)}
+        execution.status = ProcedureStatus.REVIEW_REQUIRED if candidates else ProcedureStatus.BLOCKED
+        execution.summary_findings = f"Scanned {len(candidates)} TDS-applicable candidates across inbuilt Section Master. {len(exceptions)} possible observations require review against vendor-wise annual totals, applicable section, thresholds, and payment evidence. No TDS compliance conclusion was verified."
+        execution.results_payload = {'exceptions_count': len(exceptions), 'substantive_testing_performed': False}
         execution.save()
         return execution
 
     @staticmethod
     def execute_caro_ppe_testing(engagement, execution):
-        execution.tested_records_count = 1
+        execution.tested_records_count = 0
         execution.exceptions_count = 0
-        execution.status = ProcedureStatus.PASSED_NO_EXCEPTIONS
-        execution.summary_findings = "Fixed Asset Register verified against General Ledger additions. PPE title deeds confirmed held in the name of the company."
-        execution.results_payload = {'caro_status': 'COMPLIANT'}
+        has_far = engagement.documents.filter(document_type='FIXED_ASSET_REGISTER').exists()
+        execution.status = ProcedureStatus.REVIEW_REQUIRED if has_far else ProcedureStatus.BLOCKED
+        execution.summary_findings = "Fixed-asset evidence is available for review." if has_far else "Blocked: no fixed-asset register is attached. No physical verification, ledger reconciliation, or title-deed inspection was performed."
+        execution.results_payload = {'caro_status': 'REVIEW_REQUIRED' if has_far else 'BLOCKED', 'substantive_testing_performed': False}
         execution.save()
         return execution
 
     @staticmethod
     def execute_statutory_dues_testing(engagement, execution):
-        execution.tested_records_count = 4
-        execution.exceptions_count = 0
-        execution.status = ProcedureStatus.PASSED_NO_EXCEPTIONS
-        execution.summary_findings = "No undisputed statutory dues (GST, PF, ESI, Income Tax) outstanding for a period exceeding 6 months from due date."
-        execution.results_payload = {'overdue_months': 0}
+        from apps.audit.advanced_engines import StatutoryDuesAuditEngine
+        res = StatutoryDuesAuditEngine.evaluate(engagement)
+        if not res['has_evidence']:
+            execution.tested_records_count = 0
+            execution.exceptions_count = 0
+            execution.status = ProcedureStatus.BLOCKED
+            execution.summary_findings = "Blocked: statutory dues registers, challans, returns, payment dates, and disputes were not evaluated. No nil-dues or timeliness conclusion is supported."
+            execution.results_payload = {'status': 'BLOCKED', 'substantive_testing_performed': False}
+            execution.save()
+            return execution
+
+        total_exc = res['delayed_count'] + res['arrears_over_6m_count']
+        execution.tested_records_count = res['challans_tested']
+        execution.exceptions_count = total_exc
+        execution.status = ProcedureStatus.PASSED_WITH_EXCEPTIONS if total_exc > 0 else ProcedureStatus.PASSED_NO_EXCEPTIONS
+        execution.summary_findings = (
+            f"Tested {res['challans_tested']} statutory dues challans (GST/TDS/PF/ESI): "
+            f"{res['delayed_count']} delayed deposit(s) (₹{res['delayed_amount']}), "
+            f"{res['arrears_over_6m_count']} >6-month arrear(s) (₹{res['arrears_over_6m_amount']})."
+        )
+        execution.results_payload = {**res, 'substantive_testing_performed': True}
         execution.save()
         return execution
 
     @staticmethod
     def execute_benford_testing(engagement, execution):
-        txns = list(Transaction.objects.filter(engagement=engagement))
-        execution.tested_records_count = len(txns)
-        execution.exceptions_count = 0
-        execution.status = ProcedureStatus.PASSED_NO_EXCEPTIONS
-        execution.summary_findings = f"Benford's Law first digit test completed over {len(txns)} transactions. Chi-square indicates acceptable log-normal distribution."
-        execution.results_payload = {'conformity': 'ACCEPTABLE'}
+        from apps.audit.advanced_engines import BenfordAuditEngine
+        benford = BenfordAuditEngine.analyze_transactions(engagement)
+        execution.tested_records_count = benford['sample_size']
+
+        ExceptionItem.objects.filter(procedure_execution=execution, rule_code='RULE_BENFORD_ANOMALY').delete()
+        if not benford['is_valid_sample']:
+            execution.exceptions_count = 0
+            execution.status = ProcedureStatus.BLOCKED
+            execution.summary_findings = f"Blocked: {benford['notice']}"
+            execution.results_payload = {**benford, 'substantive_testing_performed': False}
+            execution.save()
+            return execution
+
+        excs_created = 0
+        if benford['conformity'] == 'NONCONFORMITY_ANOMALY':
+            ExceptionItem.objects.create(
+                engagement=engagement,
+                procedure_execution=execution,
+                rule_code='RULE_BENFORD_ANOMALY',
+                title=f"Benford First-Digit Nonconformity (MAD={benford['mad']}, ChiSq={benford['chi_square']})",
+                category='FORENSIC_ANALYTICAL',
+                severity=ExceptionSeverity.MEDIUM,
+                status=ExceptionStatus.OPEN,
+                amount_involved=Decimal('0.00'),
+                explanation=benford['notice'],
+                recommended_action="Perform targeted SA 240 substantive sampling on flagged digit spikes and threshold-clustered vouchers.",
+                source_reference='PROC-BENFORD-01',
+            )
+            excs_created = 1
+
+        execution.exceptions_count = excs_created
+        execution.status = ProcedureStatus.PASSED_WITH_EXCEPTIONS if excs_created > 0 else ProcedureStatus.PASSED_NO_EXCEPTIONS
+        execution.summary_findings = benford['notice']
+        execution.results_payload = {**benford, 'substantive_testing_performed': True}
         execution.save()
         return execution
 
@@ -298,6 +359,7 @@ class FinancialRatiosEngine:
         fin_cost = Decimal('0.00')
         depn = Decimal('0.00')
         oth_exp = Decimal('0.00')
+        tax_exp = Decimal('0.00')
         debtors = Decimal('0.00')
         creditors = Decimal('0.00')
 
@@ -331,13 +393,15 @@ class FinancialRatiosEngine:
                 depn += amt
             if grp == ScheduleIIIGroup.OTHER_EXPENSES:
                 oth_exp += amt
+            if grp == ScheduleIIIGroup.TAX_EXPENSE:
+                tax_exp += (dr - cr)
             if grp == ScheduleIIIGroup.TRADE_RECEIVABLES:
                 debtors += amt
             if grp == ScheduleIIIGroup.TRADE_PAYABLES:
                 creditors += amt
 
         tot_exp = c_mat + emp_exp + fin_cost + depn + oth_exp
-        np_amt = (rev + oth_inc) - tot_exp
+        np_amt = (rev + oth_inc) - tot_exp - tax_exp
         tot_rev = rev + oth_inc
         np_margin = round(float((np_amt / tot_rev) * Decimal('100.0')), 2) if tot_rev > Decimal('0.00') else None
 

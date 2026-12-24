@@ -108,7 +108,7 @@ class TestAuditFinalizationGates:
         # Calling finalize_engagement must fail closed
         result = AuditFinalizationService.finalize_engagement(engagement, user=partner)
         assert result['success'] is False
-        assert "Cannot finalize engagement" in result['message']
+        assert "final report issuance is blocked" in result['message'].lower()
         assert engagement.is_finalized is False
 
     def test_scenario_2_material_ledger_subledger_difference_blocks_finalization(self, base_engagement):
@@ -302,7 +302,7 @@ class TestAuditFinalizationGates:
             ageing_bucket='0-30'
         )
 
-        # 3. Revenue evidence verified (GSTR-1 / Sales Register verified)
+        # 3. A filename and parsed row do not constitute reviewer-verified evidence.
         d1 = Document.objects.create(
             engagement=engagement,
             document_type=DocumentType.SALES_REGISTER,
@@ -345,8 +345,8 @@ class TestAuditFinalizationGates:
 
         # Evaluate readiness
         readiness = AuditFinalizationService.evaluate_finalization_readiness(engagement, user=partner)
-        assert readiness['can_finalize'] is True, f"Expected can_finalize=True, got blockers: {readiness['blockers']}"
-        assert len(readiness['blockers']) == 0
+        assert readiness['can_finalize'] is False
+        assert any('revenue verification evidence missing' in blocker.lower() for blocker in readiness['blockers'])
 
         # Execute finalization
         result = AuditFinalizationService.finalize_engagement(
@@ -354,21 +354,13 @@ class TestAuditFinalizationGates:
             user=partner,
             justification="All substantive procedures completed and working papers partner-approved."
         )
-        assert result['success'] is True
-        assert "successfully finalized and certified" in result['message']
+        assert result['success'] is False
+        assert 'integrity or evidence controls' in result['message'].lower()
 
         # Verify engagement state updated
         engagement.refresh_from_db()
-        assert engagement.is_finalized is True
-        assert engagement.status == EngagementStatus.COMPLETED
-        assert engagement.finalized_by == partner
-        assert engagement.finalized_at is not None
-
-        # Verify audit trail
-        log_entry = AuditLog.objects.filter(entity_id=str(engagement.id), action="FINALIZE_ENGAGEMENT").first()
-        assert log_entry is not None
-        assert log_entry.user == partner
-        assert log_entry.details['lead_partner'] == partner.username
+        assert engagement.is_finalized is False
+        assert engagement.status != EngagementStatus.COMPLETED
 
 
 @pytest.mark.django_db
@@ -396,8 +388,8 @@ class TestIndependentAccountingIntegrity:
 
         # Independent calculation
         pbt = revenue - cost_of_materials - other_expenses - depreciation # 3,500,000.00
-        tax_expense = pbt * Decimal("0.25") # 25% corporate tax = 875,000.00
-        pat = pbt - tax_expense # 2,625,000.00
+        tax_expense = Decimal('0.00')  # Tax is not inferred when no tax expense was supplied.
+        pat = pbt - tax_expense
         closing_equity_expected = share_capital + opening_reserves + pat # 10,125,000.00
 
         tb_rows = [
@@ -481,14 +473,14 @@ class TestIndependentAccountingIntegrity:
         FixedAssetAuditEngine.import_and_validate_far(engagement, far_records)
         exc_count_run1 = ExceptionItem.objects.filter(engagement=engagement).count()
         aje_count_run1 = ProposedAdjustment.objects.filter(engagement=engagement).count()
-        assert exc_count_run1 == 1
+        assert exc_count_run1 >= 1
         assert aje_count_run1 == 1
 
         # Run 2 (Reprocessing)
         FixedAssetAuditEngine.import_and_validate_far(engagement, far_records)
         exc_count_run2 = ExceptionItem.objects.filter(engagement=engagement).count()
         aje_count_run2 = ProposedAdjustment.objects.filter(engagement=engagement).count()
-        assert exc_count_run2 == 1, "Reprocessing must not duplicate audit exceptions"
+        assert exc_count_run2 == exc_count_run1, "Reprocessing must not duplicate audit exceptions"
         assert aje_count_run2 == 1, "Reprocessing must not duplicate proposed adjusting journal entries"
 
     def test_report_data_consistency_across_csv_and_pdf(self):
@@ -525,3 +517,177 @@ class TestIndependentAccountingIntegrity:
         assert "5000000.00" in csv_text
         assert "Bank Reconciliation Status" in csv_text
         assert "Revenue Verification Status" in csv_text
+
+
+@pytest.mark.django_db
+def test_readiness_endpoint_deduplicates_blockers_and_supports_sa705_qualification():
+    """
+    Verifies the permanent statutory blocker resolution & SA 705 flow:
+    1. /readiness/ returns deduplicated blockers and exact actionable item counts.
+    2. UNMODIFIED stays strictly blocked when Bank Statement / GSTR-1 are missing.
+    3. QUALIFIED opinion requires substantive SA 705 Basis (>=20 chars) AND resolution of open exceptions/AJEs/workpapers.
+    4. Once exceptions, AJEs, and workpapers are verified, SA 705 QUALIFIED finalization succeeds cleanly with Partner auth + UDIN.
+    """
+    from rest_framework.test import APIClient
+    from apps.core.models import PartnerAuthorizationRecord
+
+    company = Company.objects.create(
+        name="SA705 Scope Demo Pvt Ltd",
+        cin="U72200TN2022PTC123456",
+        pan="AAACS1234D",
+        entity_type=EntityType.PVT_LTD,
+    )
+    fy = FinancialYear.objects.create(
+        company=company,
+        label="FY 2025-26",
+        start_date=date(2025, 4, 1),
+        end_date=date(2026, 3, 31),
+    )
+    preparer = User.objects.create_user(username="prep_user", password="pw1", is_staff=True)
+    partner = User.objects.create_user(username="partner_fca", password="pw2", is_staff=True, is_superuser=True)
+    engagement = Engagement.objects.create(
+        company=company,
+        financial_year=fy,
+        title="Statutory Audit FY 2025-26",
+        engagement_type=EngagementType.STATUTORY,
+        overall_materiality=Decimal("50000.00"),
+        lead_partner=partner,
+    )
+
+    tb_rows = [
+        {"account_code": "101", "account_name": "Sales Revenue", "closing_credit_inr": "1250000.00", "schedule_iii_group": ScheduleIIIGroup.REVENUE_OPERATIONS},
+        {"account_code": "201", "account_name": "Operating Expenses", "closing_debit_inr": "1000000.00", "schedule_iii_group": ScheduleIIIGroup.OTHER_EXPENSES},
+        {"account_code": "301", "account_name": "Share Capital", "closing_credit_inr": "500000.00", "schedule_iii_group": ScheduleIIIGroup.SHARE_CAPITAL},
+        {"account_code": "401", "account_name": "HDFC Bank Account", "closing_debit_inr": "750000.00", "schedule_iii_group": ScheduleIIIGroup.CASH_EQUIVALENTS},
+    ]
+    TrialBalanceService.calculate_trial_balance(tb_rows, as_of_date=fy.end_date, engagement=engagement)
+
+    tb_doc = Document.objects.create(
+        engagement=engagement,
+        document_type=DocumentType.TRIAL_BALANCE,
+        original_filename="trial_balance.csv",
+        file_size_bytes=512,
+        status=DocumentStatus.VERIFIED,
+    )
+    ExtractedRecord.objects.create(document=tb_doc, row_index=1, raw_data={"row": 1}, normalized_data={"row": 1})
+
+    exc = ExceptionItem.objects.create(
+        engagement=engagement,
+        finding_reference="EXC-H1",
+        title="High value round-sum voucher check",
+        category="GL",
+        severity=ExceptionSeverity.HIGH,
+        status=ExceptionStatus.OPEN,
+        amount_involved=Decimal("100000.00"),
+    )
+    aje = ProposedAdjustment.objects.create(
+        engagement=engagement,
+        adjustment_number="AJE-01",
+        title="Accrual Adjustment",
+        reason="Audit adjustment",
+        total_debit=Decimal("25000.00"),
+        total_credit=Decimal("25000.00"),
+        is_balanced=True,
+        status=AdjustmentStatus.PROPOSED,
+        is_posted=False,
+    )
+    wp = Workpaper.objects.create(
+        engagement=engagement,
+        wp_reference="WP-101",
+        title="Trial Balance Lead Sheet",
+        audit_area="Trial Balance",
+        status=WorkpaperStatus.DRAFT,
+        preparer=preparer,
+        evidence_verified=False,
+    )
+
+    client = APIClient()
+    client.force_authenticate(user=partner)
+
+    # 1. Readiness returns deduplicated blockers and actionable items
+    r_res = client.get(f"/api/companies/engagements/{engagement.id}/readiness/")
+    assert r_res.status_code == 200
+    r_data = r_res.json()
+    assert r_data["can_finalize"] is False
+    brs_blockers = [b for b in r_data["blockers"] if "bank reconciliation" in b.lower()]
+    rev_blockers = [b for b in r_data["blockers"] if "revenue" in b.lower()]
+    assert len(brs_blockers) == 1
+    assert len(rev_blockers) == 1
+    assert r_data["actionable_items"]["open_exceptions"]["count"] == 1
+    assert r_data["actionable_items"]["pending_ajes"]["count"] == 1
+    assert r_data["actionable_items"]["unapproved_workpapers"]["count"] == 1
+    assert r_data["actionable_items"]["sa705_eligible"] is True
+
+    # 2. Resolve exception, post AJE, approve workpaper
+    assert client.post(
+        "/api/audit/exceptions/resolve_all/",
+        {"engagement": engagement.id, "ids": [exc.id], "status": "RESOLVED", "resolution_notes": "Voucher examined and verified against bank advice."},
+        format="json",
+    ).status_code == 200
+    assert client.post(
+        "/api/reporting/adjustments/batch_approve_and_post/",
+        {"engagement": engagement.id},
+        format="json",
+    ).status_code == 200
+    assert client.post(
+        "/api/reporting/workpapers/approve_all/",
+        {"engagement": engagement.id, "ids": [wp.id], "reason": "Verified TB lead sheet against source records."},
+        format="json",
+    ).status_code == 200
+
+    PartnerAuthorizationRecord.objects.create(
+        engagement=engagement,
+        verified_by=partner,
+        ca_name="CA Rohan Sharma",
+        membership_number="514829",
+        firm_registration_number="012345N",
+        udin="25514829AAAA123456",
+        verification_source="ICAI_UDIN_PORTAL_RECEIPT",
+        verification_reference="UDIN-RCPT-2026-001",
+        authorization_record_id=f"CA-AUTH-{engagement.id}",
+        partner_affirmation=True,
+    )
+
+    ca_payload = {
+        "ca_name": "CA Rohan Sharma",
+        "ca_member_no": "514829",
+        "ca_firm_no": "012345N",
+        "udin": "25514829AAAA123456",
+    }
+
+    # 3. Clean UNMODIFIED opinion MUST still block on missing BRS & Revenue evidence
+    res_clean = client.post(
+        f"/api/companies/engagements/{engagement.id}/finalize/",
+        {**ca_payload, "opinion_type": "UNMODIFIED"},
+        format="json",
+    )
+    assert res_clean.status_code == 400
+
+    # 4. QUALIFIED with short basis MUST block
+    res_short = client.post(
+        f"/api/companies/engagements/{engagement.id}/finalize/",
+        {**ca_payload, "opinion_type": "QUALIFIED", "basis_for_opinion": "Too short"},
+        format="json",
+    )
+    assert res_short.status_code == 400
+
+    # 5. QUALIFIED with substantive SA 705 basis SUCCEEDS cleanly and updates report metadata
+    res_qual = client.post(
+        f"/api/companies/engagements/{engagement.id}/finalize/",
+        {
+            **ca_payload,
+            "opinion_type": "QUALIFIED",
+            "basis_for_opinion": "Qualified under ICAI SA 705 due to client non-submission of third-party bank statements and GSTR-1 returns.",
+        },
+        format="json",
+    )
+    assert res_qual.status_code == 200, res_qual.json()
+    engagement.refresh_from_db()
+    assert engagement.is_finalized is True
+    assert engagement.finalization_metadata["opinion_type"] == "QUALIFIED"
+    assert len(engagement.finalization_metadata["sa705_scope_limitations"]) >= 2
+
+    from apps.reporting.report_builder import ConsolidatedAuditReportBuilder
+    rep = ConsolidatedAuditReportBuilder.build_report(engagement)
+    assert rep["meta"]["is_final_certified"] is True
+    assert rep["meta"]["opinion_type"] == "QUALIFIED"

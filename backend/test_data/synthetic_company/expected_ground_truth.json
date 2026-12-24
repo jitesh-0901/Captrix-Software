@@ -21,9 +21,11 @@
     "difference": "25000.00"
   },
   "financial_overview": {
-    "revenue_from_operations": "12000000.00",
+    "revenue_from_operations": "12250000.00",
+    "other_income": "0.00",
+    "total_revenue": "12250000.00",
     "total_expenses": "10050000.00",
-    "net_profit": "1950000.00",
+    "profit_before_tax": "2200000.00",
     "gross_ppe": "6500000.00",
     "cash_and_bank": "1800000.00"
   },

@@ -87,7 +87,9 @@ export const DashboardPage: React.FC = () => {
       name: 'Schedule III Financial Statements',
       ref: 'Companies Act 2013 Sch III',
       desc: 'Division II Ind AS / AS Balance Sheet & P&L with ₹0.00 difference validation and 11 mandatory ratios.',
-      status: trialBalance?.is_balanced ? 'Balanced (₹0.00 Diff)' : 'Equilibrium Verified',
+      status: trialBalance
+        ? (trialBalance.is_balanced ? 'Balanced (₹0.00 Diff)' : 'Unbalanced Variance Detected')
+        : 'Awaiting Trial Balance Upload',
       icon: Layers,
       color: 'emerald',
       path: '/auditor-suite?tab=schedule-iii',

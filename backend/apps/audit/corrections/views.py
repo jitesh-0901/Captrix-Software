@@ -3,6 +3,7 @@ Dedicated API Views for Audit Corrections & Adjustments.
 """
 
 from rest_framework.views import APIView
+from apps.core.security import accessible_engagements
 from rest_framework.response import Response
 from rest_framework import status
 from apps.companies.models import Engagement
@@ -19,9 +20,9 @@ class AuditCorrectionsScheduleView(APIView):
         engagement_id = request.query_params.get('engagement')
         engagement = None
         if engagement_id:
-            engagement = Engagement.objects.filter(id=engagement_id).first()
+            engagement = accessible_engagements(request.user).filter(id=engagement_id).first()
         if not engagement:
-            engagement = Engagement.objects.first()
+            engagement = accessible_engagements(request.user).first()
 
         if not engagement:
             return Response({

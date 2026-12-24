@@ -1,9 +1,15 @@
 import os
 import re
 from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.viewsets import ModelViewSet
+from django.conf import settings
 
 ALLOWED_EXTENSIONS = {'.xlsx', '.xls', '.csv', '.pdf', '.png', '.jpg', '.jpeg', '.zip'}
 MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024 # 100 MB
+
+
+def is_production_mode():
+    return not settings.DEBUG
 
 def sanitize_filename(filename: str) -> str:
     """
@@ -35,8 +41,11 @@ def enforce_tenant_isolation(queryset, user, company_field='company'):
     Ensures users can only access their authorized company and engagement data.
     Superusers and system administrators can view all records.
     """
-    if user is None:
+    if not is_production_mode():
         return queryset
+
+    if user is None:
+        return queryset.none()
 
     if not user.is_authenticated:
         return queryset.none()
@@ -54,7 +63,7 @@ def enforce_tenant_isolation(queryset, user, company_field='company'):
 
     if model_name == 'Company':
         return queryset.filter(
-            Q(engagements__lead_partner=user) | Q(engagements__audit_manager=user)
+            Q(created_by=user) | Q(engagements__lead_partner=user) | Q(engagements__audit_manager=user)
         ).distinct()
 
     if model_name == 'Engagement':
@@ -62,18 +71,81 @@ def enforce_tenant_isolation(queryset, user, company_field='company'):
             Q(lead_partner=user) | Q(audit_manager=user)
         ).distinct()
 
+    if model_name == 'FinancialYear':
+        return queryset.filter(
+            Q(company__created_by=user) |
+            Q(company__engagements__lead_partner=user) |
+            Q(company__engagements__audit_manager=user)
+        ).distinct()
+
     if hasattr(model, 'engagement'):
         return queryset.filter(
             Q(engagement__lead_partner=user) | Q(engagement__audit_manager=user)
         ).distinct()
 
+    if model_name == 'ReconciliationItem':
+        return queryset.filter(
+            Q(reconciliation_run__engagement__lead_partner=user) |
+            Q(reconciliation_run__engagement__audit_manager=user)
+        ).distinct()
+
     if hasattr(model, company_field):
         return queryset.filter(
+            Q(**{f"{company_field}__created_by": user}) |
             Q(**{f"{company_field}__engagements__lead_partner": user}) |
             Q(**{f"{company_field}__engagements__audit_manager": user})
         ).distinct()
 
-    return queryset
+    # Models without a known tenant relationship fail closed. Shared reference
+    # data must be exposed through an explicit read-only endpoint instead.
+    return queryset.none()
+
+
+class TenantScopedModelViewSet(ModelViewSet):
+    """Apply engagement ownership to every production queryset by default."""
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if not is_production_mode():
+            return queryset
+        return enforce_tenant_isolation(queryset, self.request.user)
+
+    def _validate_tenant_relations(self, validated_data):
+        if not is_production_mode():
+            return
+
+        relation_models = {
+            'engagement': 'Engagement',
+            'company': 'Company',
+            'financial_year': 'FinancialYear',
+            'document': 'Document',
+            'reconciliation_run': 'ReconciliationRun',
+            'parent_company': 'Company',
+        }
+        for field_name, model_name in relation_models.items():
+            instance = validated_data.get(field_name)
+            if instance is None:
+                continue
+
+            if model_name == 'Engagement':
+                allowed = accessible_engagements(self.request.user).filter(pk=instance.pk).exists()
+            elif model_name == 'Company':
+                allowed = enforce_tenant_isolation(instance.__class__.objects.all(), self.request.user).filter(pk=instance.pk).exists()
+            elif model_name == 'FinancialYear':
+                allowed = enforce_tenant_isolation(instance.__class__.objects.all(), self.request.user).filter(pk=instance.pk).exists()
+            else:
+                allowed = enforce_tenant_isolation(instance.__class__.objects.all(), self.request.user).filter(pk=instance.pk).exists()
+
+            if not allowed:
+                raise PermissionDenied(f'You are not assigned to the selected {field_name.replace("_", " ")}.')
+
+    def perform_create(self, serializer):
+        self._validate_tenant_relations(serializer.validated_data)
+        serializer.save()
+
+    def perform_update(self, serializer):
+        self._validate_tenant_relations(serializer.validated_data)
+        serializer.save()
 
 def check_engagement_access(user, engagement) -> bool:
     """
@@ -88,3 +160,33 @@ def check_engagement_access(user, engagement) -> bool:
     if role == 'ADMIN':
         return True
     return bool(engagement.lead_partner_id == user.id or engagement.audit_manager_id == user.id)
+
+
+def require_roles(user, allowed_roles, message='You are not authorized to perform this action.'):
+    """Raise a permission error unless the production user has an allowed role."""
+    if not is_production_mode():
+        return
+    if not user or not user.is_authenticated:
+        raise PermissionDenied('Authentication is required.')
+    if user.is_staff or user.is_superuser:
+        return
+    profile = getattr(user, 'profile', None)
+    if not profile or profile.role not in set(allowed_roles):
+        raise PermissionDenied(message)
+
+
+def accessible_engagements(user):
+    """Return only engagements the current user is assigned to in production."""
+    from apps.companies.models import Engagement
+
+    queryset = Engagement.objects.all()
+    if not is_production_mode():
+        return queryset
+    if not user or not user.is_authenticated:
+        return queryset.none()
+    if user.is_superuser or user.is_staff:
+        return queryset
+    profile = getattr(user, 'profile', None)
+    if profile and profile.role == 'ADMIN':
+        return queryset
+    return queryset.filter(Q(lead_partner=user) | Q(audit_manager=user)).distinct()

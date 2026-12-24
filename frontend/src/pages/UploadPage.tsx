@@ -33,13 +33,46 @@ export const UploadPage: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [companyName, setCompanyName] = useState('');
-  const [financialYear, setFinancialYear] = useState('FY 2024-25');
+  const [financialYear, setFinancialYear] = useState('');
   const [auditType, setAuditType] = useState('STATUTORY');
   const [businessTier, setBusinessTier] = useState<string>('AUTO');
   const [stagedFiles, setStagedFiles] = useState<File[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const TIER_SCOPE_DETAILS: Record<string, { label: string; threshold: string; materiality: string; purpose: string }> = {
+    AUTO: {
+      label: 'Auto-Detect Scale',
+      threshold: 'Determined from Trial Balance Turnover, Total Assets & Legal Entity Form',
+      materiality: '0.5%–1.0% of Turnover (SA 320)',
+      purpose: 'Automatically classifies Tier 1–4 during processing, calibrates SA 320 materiality, and builds the required audit document & CARO/IFC checklist.',
+    },
+    TIER_1_SMALL: {
+      label: 'Tier 1 — Small / Sole Prop',
+      threshold: 'Turnover < ₹2 Cr & Assets < ₹5 Cr',
+      materiality: '1.0% of Turnover (SA 320)',
+      purpose: 'Applies light scrutiny checklist (7 core/statutory docs), MSME 43B(h) screening, and Tax Audit readiness without enterprise branch overhead.',
+    },
+    TIER_2_SME: {
+      label: 'Tier 2 — SME / LLP',
+      threshold: 'Turnover ₹2 Cr – ₹10 Cr or LLP',
+      materiality: '1.0% of Turnover (SA 320)',
+      purpose: 'Enables SME/LLP checklist (8 docs incl. Inventory & GSTR-2B/3B ITC reconciliation) and LLP / Form 3CD statutory checks.',
+    },
+    TIER_3_MID: {
+      label: 'Tier 3 — Mid-Market Pvt Ltd',
+      threshold: 'Turnover ₹10 Cr – ₹250 Cr or Private Ltd',
+      materiality: '1.0% of Turnover (SA 320)',
+      purpose: 'Enforces full Schedule III Pvt Ltd audit (8 docs), CARO 2020 clauses, Schedule II vs IT Act depreciation, and GST/TDS cross-checks.',
+    },
+    TIER_4_ENTERPRISE: {
+      label: 'Tier 4 — Large Enterprise',
+      threshold: 'Turnover ≥ ₹250 Cr, Assets ≥ ₹100 Cr, or Public Ltd',
+      materiality: '0.5% of Turnover (Stricter SA 320)',
+      purpose: 'Activates full enterprise checklist (10 docs), Branch & Intercompany elimination, Internal Financial Controls (IFC) matrix, and stricter materiality.',
+    },
+  };
 
   const getRequiredDocsMatrix = (tier: string, eType: string): AuditDocRequirement[] => {
     const docs: AuditDocRequirement[] = [
@@ -61,33 +94,54 @@ export const UploadPage: React.FC = () => {
         mandatory: true,
         procedureImpact: 'Required for Bank Reconciliation Statement (BRS) 4-way matching against book entries.'
       },
+      {
+        title: 'Fixed Asset Register (FAR)',
+        key: 'asset',
+        mandatory: tier !== 'TIER_1_SMALL',
+        procedureImpact: 'Required for CARO 2020 Clause 3(i) & dual depreciation recalculation (Companies Act vs IT Act).'
+      },
+      {
+        title: 'Sundry Debtors & Creditors (MSME)',
+        key: 'subledger',
+        mandatory: true,
+        procedureImpact: 'Required for Section 43B(h) MSME 45-day overdue disallowance and aging risk screening.'
+      },
+      {
+        title: 'GSTR-2B & Statutory Dues',
+        key: 'gstr',
+        mandatory: tier !== 'TIER_1_SMALL',
+        procedureImpact: 'Required for GST Rule 36(4) Input Tax Credit (ITC), 26AS TDS, and challan verification.'
+      },
+      {
+        title: 'Purchase / Sales Register',
+        key: 'purchase',
+        mandatory: tier !== 'TIER_1_SMALL',
+        procedureImpact: 'Required for cross-document trade payables and turnover substantiation.'
+      },
     ];
 
-    if (eType === 'STATUTORY' || eType === 'TAX' || tier === 'AUTO' || tier === 'TIER_3_MID' || tier === 'TIER_4_ENTERPRISE') {
+    if (eType === 'STATUTORY' && (tier === 'AUTO' || tier === 'TIER_2_SME' || tier === 'TIER_3_MID' || tier === 'TIER_4_ENTERPRISE')) {
+      docs.push({
+        title: 'Inventory Valuation & Stock Sheets',
+        key: 'inventory',
+        mandatory: false,
+        procedureImpact: 'Required for physical count reconciliation and lower of cost or NRV testing.'
+      });
+    }
+
+    if (tier === 'TIER_4_ENTERPRISE') {
       docs.push(
         {
-          title: 'Fixed Asset Register (FAR)',
-          key: 'asset',
-          mandatory: false,
-          procedureImpact: 'Required for CARO 2020 Clause 3(i) & dual depreciation recalculation (Companies Act vs IT Act).'
+          title: 'Branch Trial Balances & Intercompany Matrix',
+          key: 'branch',
+          mandatory: true,
+          procedureImpact: 'Required for Tier 4 multi-branch consolidation and intercompany elimination checks.'
         },
         {
-          title: 'Sundry Debtors & Creditors (MSME)',
-          key: 'subledger',
-          mandatory: false,
-          procedureImpact: 'Required for Section 43B(h) MSME 45-day overdue disallowance and aging risk screening.'
-        },
-        {
-          title: 'GSTR-2B Statement',
-          key: 'gstr',
-          mandatory: false,
-          procedureImpact: 'Required for GST Rule 36(4) Input Tax Credit (ITC) reconciliation against purchase registers.'
-        },
-        {
-          title: 'Purchase / Sales Register',
-          key: 'purchase',
-          mandatory: false,
-          procedureImpact: 'Required for cross-document trade payables and turnover substantiation.'
+          title: 'Internal Financial Controls (IFC) Risk Matrix',
+          key: 'ifc',
+          mandatory: true,
+          procedureImpact: 'Required for Tier 4 entity-level and transaction-level internal control testing.'
         }
       );
     }
@@ -280,15 +334,16 @@ export const UploadPage: React.FC = () => {
         )}
 
         {/* Audit Context Configuration */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
           <div>
-            <label className="text-xs font-semibold text-slate-700 block mb-1.5 flex items-center gap-1.5">
+            <label htmlFor="company-legal-name" className="text-xs font-semibold text-slate-700 block mb-1.5 flex items-center gap-1.5">
               <Building2 className="w-3.5 h-3.5 text-blue-600" />
               <span>Company Legal Name</span>
             </label>
             <input
+              id="company-legal-name"
               type="text"
-              placeholder="e.g. Acme Ltd (or auto-infer)"
+              placeholder="e.g. Acme Ltd (or auto-infer from file)"
               value={companyName}
               onChange={(e) => setCompanyName(e.target.value)}
               className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 transition"
@@ -296,12 +351,13 @@ export const UploadPage: React.FC = () => {
           </div>
 
           <div>
-            <label className="text-xs font-semibold text-slate-700 block mb-1.5">
+            <label htmlFor="financial-year-input" className="text-xs font-semibold text-slate-700 block mb-1.5">
               Financial Year
             </label>
             <input
+              id="financial-year-input"
               type="text"
-              placeholder="e.g. FY 2024-25"
+              placeholder="Auto-detect from file (or e.g. FY 2025-26)"
               value={financialYear}
               onChange={(e) => setFinancialYear(e.target.value)}
               className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 transition"
@@ -309,41 +365,71 @@ export const UploadPage: React.FC = () => {
           </div>
 
           <div>
-            <label className="text-xs font-semibold text-slate-700 block mb-1.5">
+            <label htmlFor="engagement-type-select" className="text-xs font-semibold text-slate-700 block mb-1.5">
               Engagement Type
             </label>
             <select
+              id="engagement-type-select"
               value={auditType}
               onChange={(e) => setAuditType(e.target.value)}
               className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 transition"
             >
               <option value="STATUTORY">Statutory Audit (Companies Act 2013)</option>
-              <option value="TAX">Tax Audit (Section 44AB / Form 3CD)</option>
-              <option value="INTERNAL">Internal Audit (Risk & Controls)</option>
-              <option value="BANK">Bank Concurrent Audit</option>
-              <option value="STOCK">Stock & Working Capital Audit</option>
-              <option value="LLP">LLP Statutory Audit</option>
+              <option value="TAX_AUDIT">Tax Audit (Section 44AB / Form 3CD)</option>
+              <option value="INTERNAL">Internal Audit (Risk &amp; Controls)</option>
+              <option value="BANK_AUDIT">Bank Concurrent Audit</option>
+              <option value="STOCK_AUDIT">Stock &amp; Working Capital Audit</option>
+              <option value="LLP_AUDIT">LLP Statutory Audit</option>
             </select>
           </div>
 
           <div>
-            <label className="text-xs font-semibold text-slate-700 block mb-1.5 flex items-center justify-between">
-              <span>Business Scale Tier</span>
-              <span className="text-[10px] text-blue-600 font-normal">Auto-detected from Turnover</span>
-            </label>
+            <div className="flex items-center justify-between gap-2 mb-1.5">
+              <label htmlFor="business-scale-tier" className="text-xs font-semibold text-slate-700 whitespace-nowrap">
+                Business Scale Tier
+              </label>
+              <span className="text-[10px] px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200 font-medium whitespace-nowrap">
+                {businessTier === 'AUTO' ? 'Auto-detected from Turnover' : 'Manual Override'}
+              </span>
+            </div>
             <select
+              id="business-scale-tier"
               value={businessTier}
               onChange={(e) => setBusinessTier(e.target.value)}
               className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 transition"
             >
-              <option value="AUTO">⚡ Auto-Detect Scale (Automated Scale Detection)</option>
-              <option value="TIER_3_MID">Tier 3 — Mid-Market Pvt Ltd (Standard Statutory Audit)</option>
-              <option value="TIER_4_ENTERPRISE">Tier 4 — Large Enterprise (Reliance / Listed / Multi-Branch)</option>
-              <option value="TIER_2_SME">Tier 2 — SME / LLP (Growing Firm)</option>
-              <option value="TIER_1_SMALL">Tier 1 — Small / Sole Prop (Light Scrutiny)</option>
+              <option value="AUTO">Auto-Detect Scale (Turnover, Assets &amp; Legal Form)</option>
+              <option value="TIER_1_SMALL">Tier 1 — Small / Sole Prop (&lt; ₹2 Cr · Light Scrutiny)</option>
+              <option value="TIER_2_SME">Tier 2 — SME / LLP (₹2 Cr – ₹10 Cr)</option>
+              <option value="TIER_3_MID">Tier 3 — Mid-Market Pvt Ltd (₹10 Cr – ₹250 Cr · Standard Audit)</option>
+              <option value="TIER_4_ENTERPRISE">Tier 4 — Large Enterprise (≥ ₹250 Cr / Public Ltd · Branch &amp; IFC)</option>
             </select>
           </div>
         </div>
+
+        {/* Scale Tier Purpose & Audit Scope Impact */}
+        {(() => {
+          const tierInfo = TIER_SCOPE_DETAILS[businessTier] || TIER_SCOPE_DETAILS.AUTO;
+          return (
+            <div className="mb-6 p-3.5 rounded-2xl bg-blue-50/70 border border-blue-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <HelpCircle className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+                <div className="text-xs text-slate-700 leading-relaxed">
+                  <span className="font-semibold text-slate-900">{tierInfo.label}:</span>{' '}
+                  {tierInfo.purpose}
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                <span className="text-[10px] font-semibold px-2.5 py-1 rounded-lg bg-white border border-blue-200 text-blue-800 whitespace-nowrap">
+                  {tierInfo.materiality}
+                </span>
+                <span className="text-[10px] font-semibold px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-slate-700 whitespace-nowrap">
+                  {requiredDocs.length} Scope Docs
+                </span>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* UNIFIED MASTER AUDIT PACK STATUS & CORE AUDIT AREAS */}
         {stagedFiles.length === 0 ? (

@@ -38,17 +38,26 @@ class EngagementCompletionService:
 
         # 1. Document Completeness: Missing required documents
         required_docs = config.required_documents if config else []
-        uploaded_doc_titles = list(engagement.documents.values_list('original_filename', flat=True))
+        uploaded_doc_types = set(engagement.documents.values_list('document_type', flat=True))
+        required_title_to_type = {
+            'signed trial balance': 'TRIAL_BALANCE',
+            'trial balance': 'TRIAL_BALANCE',
+            'general ledger dump': 'GENERAL_LEDGER',
+            'bank statements & brs': 'BANK_STATEMENT',
+            'fixed asset register (far)': 'FIXED_ASSET_REGISTER',
+            'sundry debtors ageing schedule': 'SUBLEDGER_AGING',
+            'sundry creditors & msme classification': 'SUBLEDGER_AGING',
+            'gstr-2b statement': 'GSTR_2B',
+            'gstr-1 returns': 'GSTR_1',
+            'e-way bill records': 'EWAY_BILL',
+        }
         missing_docs = []
         for req in required_docs:
             title = req.get('title') if isinstance(req, dict) else str(req)
-            if isinstance(req, dict) and req.get('status') == 'MISSING':
+            required_type = (req.get('document_type') if isinstance(req, dict) else None) or required_title_to_type.get(str(title).lower())
+            # Template status labels and filenames are not evidence that a file exists.
+            if not required_type or required_type not in uploaded_doc_types:
                 missing_docs.append(title)
-            elif not any(title.lower() in fn.lower() for fn in uploaded_doc_titles) and len(uploaded_doc_titles) < len(required_docs):
-                if isinstance(req, dict) and req.get('status') == 'RECEIVED':
-                    pass
-                else:
-                    missing_docs.append(title)
 
         doc_item_satisfied = (len(missing_docs) == 0)
         checklist_items.append({
@@ -64,7 +73,7 @@ class EngagementCompletionService:
 
         # 2. Unprocessed or Failed Document Uploads
         failed_or_pending_docs = engagement.documents.filter(
-            status__in=[DocumentStatus.UPLOADED, DocumentStatus.PROCESSING, DocumentStatus.FAILED]
+            status__in=[DocumentStatus.UPLOADED, DocumentStatus.PROCESSING, DocumentStatus.REVIEW_REQUIRED, DocumentStatus.FAILED]
         )
         uploads_satisfied = (failed_or_pending_docs.count() == 0)
         checklist_items.append({
@@ -73,7 +82,7 @@ class EngagementCompletionService:
             'category': 'INGESTION',
             'is_satisfied': uploads_satisfied,
             'is_mandatory': True,
-            'details': "All uploaded files verified." if uploads_satisfied else f"{failed_or_pending_docs.count()} file(s) in failed or unparsed state.",
+            'details': "Uploaded files passed extraction checks; substantive evidence is not verified." if uploads_satisfied else f"{failed_or_pending_docs.count()} file(s) in failed, ambiguous, or review-required state.",
             'pending_files': list(failed_or_pending_docs.values_list('original_filename', flat=True)),
             'blocker_message': f"{failed_or_pending_docs.count()} document upload(s) in failed or unparsed state." if not uploads_satisfied else None
         })
@@ -82,16 +91,25 @@ class EngagementCompletionService:
         tb = engagement.trial_balances.first()
         tb_balanced = tb.is_balanced if tb else False
         tb_diff = tb.difference_amount if tb else Decimal('0.00')
-        accounting_satisfied = tb_balanced and (tb_diff == Decimal('0.00'))
+        accounting_satisfied = bool(tb and tb_balanced and (tb_diff == Decimal('0.00')))
+        if not tb:
+            tb_details = "Trial Balance has not been generated or uploaded yet."
+            tb_blocker = "Trial Balance record is missing (upload accounts and run the pipeline)."
+        elif accounting_satisfied:
+            tb_details = "Trial balance is balanced (Dr == Cr)."
+            tb_blocker = None
+        else:
+            tb_details = f"Trial balance difference: ₹{abs(tb_diff):,.2f}."
+            tb_blocker = f"Trial Balance is unbalanced with variance ₹{abs(tb_diff):,.2f}."
         checklist_items.append({
             'code': 'CHK-03-TRIAL-BALANCE',
             'title': 'Trial Balance Double-Entry Equilibrium',
             'category': 'ACCOUNTING',
             'is_satisfied': accounting_satisfied,
             'is_mandatory': True,
-            'details': "Trial balance is balanced (Dr == Cr)." if accounting_satisfied else f"Trial balance difference: ₹{abs(tb_diff):,.2f}.",
+            'details': tb_details,
             'difference_amount': str(tb_diff),
-            'blocker_message': f"Trial Balance is unbalanced with variance ₹{abs(tb_diff):,.2f}." if not accounting_satisfied else None
+            'blocker_message': tb_blocker
         })
 
         # 4. Unresolved Material Exceptions (> Overall Materiality)
@@ -113,33 +131,49 @@ class EngagementCompletionService:
         })
 
         # 5. Incomplete Required Audit Procedures
+        total_procs = engagement.procedure_executions.count()
         incomplete_procs = engagement.procedure_executions.filter(
             status__in=[ProcedureStatus.NOT_STARTED, ProcedureStatus.RUNNING, ProcedureStatus.BLOCKED]
         )
-        procs_satisfied = (engagement.procedure_executions.exists() and incomplete_procs.count() == 0)
+        incomplete_procs_count = incomplete_procs.count()
+        procs_satisfied = (total_procs > 0 and incomplete_procs_count == 0)
+        if total_procs == 0:
+            procs_details = "0 audit procedures executed yet."
+            procs_blocker = "Audit procedures have not been executed yet."
+        else:
+            procs_details = f"{total_procs - incomplete_procs_count} completed; {incomplete_procs_count} pending/blocked."
+            procs_blocker = f"{incomplete_procs_count} audit procedure(s) are incomplete or blocked." if not procs_satisfied else None
         checklist_items.append({
             'code': 'CHK-05-PROCEDURES',
             'title': 'Execution of Applicable Audit Procedures',
             'category': 'AUDIT_EXECUTION',
             'is_satisfied': procs_satisfied,
             'is_mandatory': True,
-            'details': f"{engagement.procedure_executions.count() - incomplete_procs.count()} completed; {incomplete_procs.count()} pending/blocked.",
-            'incomplete_count': incomplete_procs.count(),
-            'blocker_message': f"{incomplete_procs.count()} audit procedure(s) are incomplete or blocked." if not procs_satisfied else None
+            'details': procs_details,
+            'incomplete_count': incomplete_procs_count,
+            'blocker_message': procs_blocker
         })
 
         # 6. Unreviewed or Unapproved Workpapers (SA 230)
+        total_wps = engagement.workpapers.count()
         unapproved_wps = engagement.workpapers.exclude(status__in=[WorkpaperStatus.APPROVED, WorkpaperStatus.PARTNER_AUTHORIZED])
-        wps_satisfied = (engagement.workpapers.exists() and unapproved_wps.count() == 0)
+        unapproved_wps_count = unapproved_wps.count()
+        wps_satisfied = (total_wps > 0 and unapproved_wps_count == 0)
+        if total_wps == 0:
+            wps_details = "0 SA 230 working papers drafted yet."
+            wps_blocker = "SA 230 working papers have not been drafted yet."
+        else:
+            wps_details = f"{total_wps - unapproved_wps_count} of {total_wps} workpapers approved."
+            wps_blocker = f"{unapproved_wps_count} workpaper(s) require review and partner approval." if not wps_satisfied else None
         checklist_items.append({
             'code': 'CHK-06-WORKPAPERS',
             'title': 'Workpaper Review & Partner Sign-off (SA 230)',
             'category': 'GOVERNANCE',
             'is_satisfied': wps_satisfied,
             'is_mandatory': True,
-            'details': f"{engagement.workpapers.count() - unapproved_wps.count()} of {engagement.workpapers.count()} workpapers approved.",
-            'unapproved_count': unapproved_wps.count(),
-            'blocker_message': f"{unapproved_wps.count()} workpaper(s) require review and partner approval." if not wps_satisfied else None
+            'details': wps_details,
+            'unapproved_count': unapproved_wps_count,
+            'blocker_message': wps_blocker
         })
 
         # 7. Unapproved Proposed Adjustments (AJE Layer)

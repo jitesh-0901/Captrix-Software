@@ -14,7 +14,11 @@ import mimetypes
 from django.db import transaction, models
 from django.db.models import Q
 
-from apps.companies.models import Company, FinancialYear, Engagement, EngagementType, EntityType
+from apps.companies.models import (
+    Company, FinancialYear, Engagement, EngagementType,
+    EntityType, BusinessTier, EngagementWorkflowConfig
+)
+from apps.companies.periods import derive_indian_fy_from_dates, format_period_label, parse_indian_fy_label
 from apps.ingestion.models import (
     Document, DocumentStatus, DocumentType,
     ProcessingRun, ProcessingRunStage, ProcessingRunStatus,
@@ -87,13 +91,22 @@ class AutomationOrchestratorService:
         cls,
         files=None,
         company_name: str = None,
-        financial_year_label: str = "FY 2024-25",
+        financial_year_label: str = None,
         user=None,
-        engagement_id: int = None
+        engagement_id: int = None,
+        business_tier: str = None,
+        audit_type: str = None,
+        calibrate_materiality: bool = False,
     ) -> ProcessingRun:
         """Initializes a new ProcessingRun instance with structured stage metadata."""
         now = timezone.now()
         run_uid = f"RUN-{now.strftime('%Y%m%d-%H%M%S')}-{os.urandom(2).hex().upper()}"
+
+        raw_tier = (business_tier or 'AUTO').strip().upper()
+        requested_tier = raw_tier if raw_tier in BusinessTier.values else 'AUTO'
+        raw_audit_type = (audit_type or EngagementType.STATUTORY).strip().upper()
+        effective_audit_type = raw_audit_type if raw_audit_type in EngagementType.values else EngagementType.STATUTORY
+        auto_created_engagement = False
 
         stage_statuses = {
             stage: {
@@ -115,25 +128,35 @@ class AutomationOrchestratorService:
         elif company_name and company_name.strip():
             clean_name = company_name.strip()
             company = Company.objects.filter(name__iexact=clean_name).first()
+            selected_period = parse_indian_fy_label(financial_year_label) if financial_year_label else None
             if not company:
+                inferred_in = bool(selected_period or (financial_year_label and 'fy' in financial_year_label.lower()) or files)
+                default_tier = requested_tier if requested_tier in BusinessTier.values else BusinessTier.TIER_3_MID
                 company = Company.objects.create(
                     name=clean_name,
-                    entity_type=EntityType.PVT_LTD
+                    jurisdiction_code='IN' if inferred_in else 'ZZ',
+                    functional_currency='INR' if inferred_in else 'XXX',
+                    entity_type=EntityType.PVT_LTD,
+                    business_tier=default_tier,
+                    created_by=user,
                 )
-            fy_lbl = financial_year_label or "FY 2024-25"
-            fy, _ = company.financial_years.get_or_create(
-                label=fy_lbl,
-                defaults={'start_date': date(2024, 4, 1), 'end_date': date(2025, 3, 31)}
-            )
-            engagement = Engagement.objects.filter(company=company, financial_year=fy).first()
-            if not engagement:
-                engagement = Engagement.objects.create(
-                    company=company,
-                    financial_year=fy,
-                    title=f"Statutory Audit {fy_lbl}",
-                    engagement_type=EngagementType.STATUTORY,
-                    overall_materiality=Decimal('500000.00'),
+            if selected_period:
+                fy_lbl = financial_year_label.strip()
+                fy, _ = company.financial_years.get_or_create(
+                    label=fy_lbl,
+                    defaults={'start_date': selected_period[0], 'end_date': selected_period[1]}
                 )
+                engagement = Engagement.objects.filter(company=company, financial_year=fy).first()
+                if not engagement:
+                    engagement = Engagement.objects.create(
+                        company=company,
+                        financial_year=fy,
+                        title=f"{effective_audit_type.replace('_', ' ').title()} {fy_lbl}",
+                        engagement_type=effective_audit_type,
+                        overall_materiality=Decimal('500000.00'),
+                        lead_partner=user,
+                    )
+                    auto_created_engagement = True
 
         run = ProcessingRun.objects.create(
             run_id=run_uid,
@@ -149,7 +172,11 @@ class AutomationOrchestratorService:
                 'level': 'INFO',
                 'message': f"Run initialized for {len(files) if files else 0} document(s)."
             }],
-            summary_metrics={},
+            summary_metrics={
+                'requested_business_tier': requested_tier,
+                'requested_audit_type': effective_audit_type,
+                'calibrate_materiality': bool(calibrate_materiality or auto_created_engagement or not engagement),
+            },
             blockers=[],
             initiated_by=user
         )
@@ -157,46 +184,42 @@ class AutomationOrchestratorService:
 
     @classmethod
     def _get_or_create_placeholder_engagement(cls, run=None) -> Engagement:
-        """Helper to guarantee valid foreign key for newly ingested documents before normalization."""
+        """Attach uploads before period detection without inventing a reporting year."""
         if run and run.engagement:
             return run.engagement
         if run and run.company:
+            pending_label = f"PEND-{run.run_id[-8:]}"
             fy, _ = run.company.financial_years.get_or_create(
-                label="FY 2024-25",
-                defaults={'start_date': date(2024, 4, 1), 'end_date': date(2025, 3, 31)}
+                label=pending_label,
+                defaults={'start_date': date(1900, 1, 1), 'end_date': date(1900, 1, 2)}
             )
             engagement = Engagement.objects.filter(company=run.company, financial_year=fy).first()
             if not engagement:
                 engagement = Engagement.objects.create(
                     company=run.company,
                     financial_year=fy,
-                    title="Statutory Audit FY 2024-25",
+                    title="Statutory Audit (period detection pending)",
                     engagement_type=EngagementType.STATUTORY,
                     overall_materiality=Decimal('500000.00'),
                 )
             return engagement
 
-        existing = Engagement.objects.first()
-        if existing:
-            return existing
-
         run_suffix = run.run_id[-6:] if run and hasattr(run, 'run_id') and run.run_id else "Upload"
         company = Company.objects.create(
             name=f"Staged Client ({run_suffix})",
-            cin="U72900MH2024PTC999999",
-            pan="PANNOTREC01",
-            gstin="27PANNOTREC011Z5",
+            jurisdiction_code='ZZ',
+            functional_currency='XXX',
             entity_type=EntityType.PVT_LTD
         )
         fy = company.financial_years.create(
-            label="FY 2024-25",
-            start_date=date(2024, 4, 1),
-            end_date=date(2025, 3, 31)
+            label=f"PEND-{run_suffix}",
+            start_date=date(1900, 1, 1),
+            end_date=date(1900, 1, 2)
         )
         engagement = Engagement.objects.create(
             company=company,
             financial_year=fy,
-            title="Statutory Audit FY 2024-25",
+            title="Statutory Audit (period detection pending)",
             engagement_type=EngagementType.STATUTORY,
             overall_materiality=Decimal('500000.00'),
         )
@@ -208,7 +231,7 @@ class AutomationOrchestratorService:
         run,
         uploaded_files=None,
         company_hint: str = None,
-        fy_hint: str = "FY 2024-25"
+        fy_hint: str = None
     ) -> ProcessingRun:
         """
         Executes all 14 deterministic stages sequentially.
@@ -216,6 +239,30 @@ class AutomationOrchestratorService:
         """
         if isinstance(run, str):
             run = ProcessingRun.objects.get(run_id=run)
+
+        if run.engagement:
+            company = run.engagement.company
+            is_staged_unknown = (
+                (company.jurisdiction_code == 'ZZ' or company.functional_currency == 'XXX')
+                and (bool(uploaded_files) or run.documents.exists())
+            )
+            if not is_staged_unknown:
+                scope_issues = []
+                if company.jurisdiction_code != 'IN':
+                    scope_issues.append(f"Unsupported jurisdiction: {company.jurisdiction_code}. No statutory pipeline output was generated.")
+                if company.functional_currency != 'INR':
+                    scope_issues.append(f"Unsupported functional currency: {company.functional_currency}. No monetary audit conclusions were generated.")
+                if scope_issues:
+                    detail = ' '.join(scope_issues)
+                    run.status = ProcessingRunStatus.BLOCKED
+                    run.current_stage = ProcessingRunStage.FILE_VALIDATION
+                    run.stage_statuses['FILE_VALIDATION'] = {
+                        'status': 'BLOCKED', 'details': detail, 'updated_at': timezone.now().isoformat()
+                    }
+                    run.blockers.append({'stage': 'FILE_VALIDATION', 'reason': detail})
+                    cls._log_stage(run, 'FILE_VALIDATION', detail, level='WARNING')
+                    run.save()
+                    return run
 
         run.status = ProcessingRunStatus.RUNNING
         run.save(update_fields=['status'])
@@ -443,9 +490,11 @@ class AutomationOrchestratorService:
                     f.seek(0)
                     clean_name = sanitize_filename(f.name)
 
-                    # Check duplicate and replace prior versions to avoid cascading duplicate vouchers
+                    # Check duplicate and replace prior versions (including unpacked multi-sheet siblings)
                     target_eng = run.engagement or cls._get_or_create_placeholder_engagement(run)
-                    prior_docs = Document.objects.filter(engagement=target_eng, file_hash=f_hash)
+                    prior_docs = Document.objects.filter(engagement=target_eng).filter(
+                        models.Q(file_hash=f_hash) | models.Q(original_filename__startswith=f"{clean_name} [")
+                    )
                     if prior_docs.exists():
                         cls._log_stage(run, 'UPLOAD_RECEIVED', f"File '{clean_name}' re-upload detected. Superseding {prior_docs.count()} prior document(s) for this engagement.", level='INFO')
                         for pd in prior_docs:
@@ -553,6 +602,10 @@ class AutomationOrchestratorService:
                         detected = 'TRIAL_BALANCE'
                     elif 'bank' in fname_lower or 'statement' in fname_lower or 'passbook' in fname_lower:
                         detected = 'BANK_STATEMENT'
+                    elif 'gstr_1' in fname_lower or 'gstr1' in fname_lower or 'gstr-1' in fname_lower:
+                        detected = 'GSTR_1'
+                    elif 'eway' in fname_lower or 'e-way' in fname_lower or 'e_way' in fname_lower:
+                        detected = 'EWAY_BILL'
                     elif 'gstr_2b' in fname_lower or '2b' in fname_lower or 'itc' in fname_lower:
                         detected = 'GSTR_2B'
                     elif 'purchase' in fname_lower:
@@ -575,12 +628,14 @@ class AutomationOrchestratorService:
 
         # Calculate Audit Completeness & Missing Documents Assessment
         audit_doc_registry = {
-            'TRIAL_BALANCE': {'title': 'Signed Trial Balance', 'mandatory': True, 'scope': 'Double-entry equilibrium & Schedule III statements'},
+            'TRIAL_BALANCE': {'title': 'Trial Balance', 'mandatory': True, 'scope': 'Double-entry arithmetic & Schedule III mapping review'},
             'GENERAL_LEDGER': {'title': 'General Ledger Dump', 'mandatory': True, 'scope': 'Journal scrutiny, Benford forensic analysis & round sums'},
             'BANK_STATEMENT': {'title': 'Bank Statements & BRS', 'mandatory': True, 'scope': 'Bank reconciliation statement (BRS) & passbook verification'},
             'FIXED_ASSET_REGISTER': {'title': 'Fixed Asset Register (FAR)', 'mandatory': False, 'scope': 'Dual depreciation (Sch II vs Sec 32) & CARO 3(i)'},
             'SUBLEDGER_AGING': {'title': 'Subledger Aging (Debtors/Creditors)', 'mandatory': False, 'scope': 'Section 43B(h) MSME 45-day overdue disallowance'},
             'GSTR_2B': {'title': 'GSTR-2B Statement', 'mandatory': False, 'scope': 'GST Rule 36(4) Input Tax Credit (ITC) reconciliation'},
+            'GSTR_1': {'title': 'GSTR-1 Returns', 'mandatory': True, 'scope': 'Revenue occurrence and cut-off corroboration'},
+            'EWAY_BILL': {'title': 'E-way Bill Records', 'mandatory': True, 'scope': 'Revenue delivery/cut-off corroboration'},
             'PURCHASE_REGISTER': {'title': 'Purchase Register', 'mandatory': False, 'scope': 'Trade payables substantiation & invoice cross-matching'},
         }
 
@@ -594,7 +649,7 @@ class AutomationOrchestratorService:
                 received_docs.append({
                     'type': doc_type,
                     'title': info['title'],
-                    'status': 'VERIFIED',
+                    'status': 'AVAILABLE_FOR_REVIEW',
                     'count': classified_counts.get(doc_type, 1),
                     'scope': info['scope']
                 })
@@ -658,8 +713,14 @@ class AutomationOrchestratorService:
     def _stage_data_validation(cls, run: ProcessingRun, context: dict) -> tuple[bool, str]:
         total_valid = 0
         total_review = 0
+        monetary_terms = ('amount', 'debit', 'credit', 'balance', 'value', 'tax', 'cost', 'depn', 'depreciation')
+        non_monetary_exclusions = ('period', 'rate', 'pct', 'percent', 'method', 'framework', 'code', 'status', 'eligibility', 'category', 'type', 'gstin', 'pan', 'cin', 'id')
+        blank_tokens = {'-', '--', 'nil', 'na', 'n/a', '—', '–', '−'}
+
         for doc in context['documents']:
-            records = doc.extracted_records.all()
+            doc_review = 0
+            records = list(doc.extracted_records.all())
+            to_update = []
             for r in records:
                 raw = r.raw_data
                 norm = {}
@@ -668,13 +729,15 @@ class AutomationOrchestratorService:
 
                 for k, v in raw.items():
                     k_lower = k.lower()
-                    if any(term in k_lower for term in ['amount', 'debit', 'credit', 'balance', 'value', 'tax', 'cost', 'depn', 'depreciation']):
+                    is_monetary_col = any(term in k_lower for term in monetary_terms) and not any(ex in k_lower for ex in non_monetary_exclusions)
+                    if is_monetary_col:
                         dec_val = parse_indian_amount(v)
                         if dec_val is not None:
                             norm[k] = str(dec_val)
                         else:
                             norm[k] = v
-                            if v and str(v).strip() not in ['-', '--', 'nil']:
+                            v_clean = str(v).strip().lower() if v is not None else ''
+                            if v_clean and v_clean not in blank_tokens:
                                 notes.append(f"Ambiguous currency figure in {k}")
                                 is_valid = False
                     elif 'date' in k_lower:
@@ -693,14 +756,22 @@ class AutomationOrchestratorService:
                 r.validation_status = 'VALID' if is_valid else 'REVIEW_REQUIRED'
                 r.validation_notes = "; ".join(notes)
                 r.confidence_score = Decimal('0.98') if is_valid else Decimal('0.60')
-                r.save(update_fields=['normalized_data', 'validation_status', 'validation_notes', 'confidence_score'])
+                to_update.append(r)
 
                 if is_valid:
                     total_valid += 1
                 else:
                     total_review += 1
+                    doc_review += 1
 
-            doc.status = DocumentStatus.VERIFIED if total_review == 0 else DocumentStatus.REVIEW_REQUIRED
+            if to_update:
+                ExtractedRecord.objects.bulk_update(
+                    to_update,
+                    ['normalized_data', 'validation_status', 'validation_notes', 'confidence_score'],
+                    batch_size=500,
+                )
+
+            doc.status = DocumentStatus.REVIEW_REQUIRED if doc_review else DocumentStatus.VERIFIED
             doc.save(update_fields=['status'])
 
         return True, f"Validated records across all documents: {total_valid} valid, {total_review} review-required."
@@ -715,6 +786,58 @@ class AutomationOrchestratorService:
         extracted_fy = None
         extracted_start = None
         extracted_end = None
+        extracted_currency = None
+        extracted_jurisdiction = None
+        extracted_cin = None
+        extracted_pan = None
+        extracted_gstin = None
+
+        def _detect_indian_scope_from_docs(docs, fy_lbl: str = None) -> tuple[str, str]:
+            if extracted_jurisdiction and extracted_currency:
+                return extracted_jurisdiction.upper()[:2], extracted_currency.upper()[:3]
+            if extracted_currency:
+                curr = extracted_currency.upper()[:3]
+                if curr == 'INR':
+                    return 'IN', 'INR'
+                return 'ZZ', curr
+
+            indian_signals = bool(fy_lbl and parse_indian_fy_label(fy_lbl))
+            foreign_curr = None
+            for d in docs or []:
+                fname = (d.original_filename or '').lower()
+                if any(tok in fname for tok in ('gst', 'fy2', 'fy_', 'india', 'indian', 'inr', 'tds', 'caro', '3cd', 'schedule')):
+                    indian_signals = True
+                for rec in d.extracted_records.all()[:15]:
+                    raw = rec.raw_data or {}
+                    for k, v in raw.items():
+                        k_l = str(k).lower()
+                        v_s = str(v or '').lower()
+                        if any(tok in k_l for tok in ('_inr', '(inr)', 'gstin', 'cgst', 'sgst', 'igst', 'hsn', 'msme', 'tds', 'pan', 'cin')):
+                            indian_signals = True
+                        elif '₹' in v_s or 'inr' in v_s or 'fy 20' in v_s:
+                            indian_signals = True
+                        elif any(fc in k_l for fc in ('(usd)', '_usd', '(eur)', '_eur', '(gbp)', '_gbp')):
+                            foreign_curr = 'USD' if 'usd' in k_l else ('EUR' if 'eur' in k_l else 'GBP')
+            if foreign_curr:
+                return 'ZZ', foreign_curr
+            if indian_signals or (docs and len(docs) > 0):
+                return 'IN', 'INR'
+            return 'ZZ', 'XXX'
+
+        def source_transaction_dates():
+            dates = []
+            for source_doc in context.get('documents', []):
+                if source_doc.document_type != DocumentType.GENERAL_LEDGER:
+                    continue
+                for record in source_doc.extracted_records.all():
+                    row = record.normalized_data or record.raw_data or {}
+                    for key, value in row.items():
+                        key_clean = str(key).strip().lower().replace('-', '_').replace(' ', '_')
+                        if key_clean in {'date', 'voucher_date', 'transaction_date', 'posting_date', 'document_date'}:
+                            parsed = parse_flexible_date(value)
+                            if parsed:
+                                dates.append(date.fromisoformat(parsed))
+            return dates
 
         for doc in context.get('documents', []):
             if doc.file and os.path.exists(doc.file.path):
@@ -727,28 +850,85 @@ class AutomationOrchestratorService:
                             s_clean = sname.upper().replace(' ', '_').replace('-', '_')
                             if any(k in s_clean for k in ['READ_ME', 'README', 'METADATA', 'INFO', 'PROFILE', 'CLIENT']):
                                 ws = wb[sname]
-                                rows = list(ws.iter_rows(values_only=True))
+                                rows = [r for r in ws.iter_rows(values_only=True) if any(c is not None and str(c).strip() != '' for c in r)]
+
+                                def _apply_meta_pair(h_key: str, val):
+                                    nonlocal extracted_company, extracted_fy, extracted_currency, extracted_jurisdiction, extracted_start, extracted_end, extracted_cin, extracted_pan, extracted_gstin
+                                    if val is None or str(val).strip() == '':
+                                        return
+                                    if h_key in ('company', 'company_name', 'entity_name', 'client', 'legal_name'):
+                                        extracted_company = str(val).strip()
+                                    elif h_key in ('financial_year', 'fy', 'fiscal_year'):
+                                        extracted_fy = str(val).strip()
+                                    elif h_key in ('currency', 'functional_currency'):
+                                        extracted_currency = str(val).strip().upper()
+                                    elif h_key in ('jurisdiction', 'jurisdiction_code', 'country'):
+                                        val_str = str(val).strip().upper()
+                                        extracted_jurisdiction = 'IN' if val_str in ('IN', 'INDIA') else val_str[:2]
+                                    elif h_key in ('period_start', 'start_date', 'from_date'):
+                                        if isinstance(val, (datetime, date)):
+                                            extracted_start = val.date() if isinstance(val, datetime) else val
+                                        else:
+                                            dt_s = parse_flexible_date(val)
+                                            if dt_s:
+                                                extracted_start = date.fromisoformat(dt_s)
+                                    elif h_key in ('period_end', 'end_date', 'to_date'):
+                                        if isinstance(val, (datetime, date)):
+                                            extracted_end = val.date() if isinstance(val, datetime) else val
+                                        else:
+                                            dt_e = parse_flexible_date(val)
+                                            if dt_e:
+                                                extracted_end = date.fromisoformat(dt_e)
+                                    elif h_key in ('cin', 'corporate_identity_number', 'cin_no'):
+                                        extracted_cin = str(val).strip().upper()
+                                    elif h_key in ('pan', 'pan_no', 'permanent_account_number'):
+                                        extracted_pan = str(val).strip().upper()
+                                    elif h_key in ('gstin', 'gst_no', 'gstin_no'):
+                                        extracted_gstin = str(val).strip().upper()
+
+                                # Support both vertical key-value Metadata sheets and 2-row tabular sheets
                                 if len(rows) >= 2:
                                     headers = [str(c).lower().replace(' ', '_').replace('-', '_').strip() if c else '' for c in rows[0]]
-                                    data_row = rows[1]
-                                    for idx, h in enumerate(headers):
-                                        val = data_row[idx] if idx < len(data_row) else None
-                                        if not val:
-                                            continue
-                                        if any(target == h for target in ['company', 'company_name', 'entity_name', 'client', 'legal_name']):
-                                            extracted_company = str(val).strip()
-                                        elif any(target == h for target in ['financial_year', 'fy', 'fiscal_year']):
-                                            extracted_fy = str(val).strip()
-                                        elif any(target == h for target in ['period_start', 'start_date', 'from_date']):
-                                            if isinstance(val, (datetime, date)):
-                                                extracted_start = val.date() if isinstance(val, datetime) else val
-                                        elif any(target == h for target in ['period_end', 'end_date', 'to_date']):
-                                            if isinstance(val, (datetime, date)):
-                                                extracted_end = val.date() if isinstance(val, datetime) else val
+                                    is_kv_sheet = (
+                                        len(rows[0]) >= 2
+                                        and headers[0] in ('field', 'attribute', 'parameter', 'key', 'property', 'particulars')
+                                    ) or (len(rows) > 2 and sum(1 for h in headers if h in ('company', 'company_name', 'financial_year', 'fy', 'currency', 'pan', 'cin', 'gstin')) <= 1)
+                                    if is_kv_sheet:
+                                        start_kv = 1 if headers[0] in ('field', 'attribute', 'parameter', 'key', 'property', 'particulars') else 0
+                                        for kv_row in rows[start_kv:]:
+                                            if len(kv_row) >= 2 and kv_row[0]:
+                                                k_norm = str(kv_row[0]).lower().replace(' ', '_').replace('-', '_').strip()
+                                                _apply_meta_pair(k_norm, kv_row[1])
+                                    else:
+                                        data_row = rows[1]
+                                        for idx, h in enumerate(headers):
+                                            val = data_row[idx] if idx < len(data_row) else None
+                                            _apply_meta_pair(h, val)
                                 if extracted_company:
                                     break
                     except Exception as e:
                         logger.warning(f"Metadata sheet inspection failed for {doc.original_filename}: {e}")
+                elif ext == '.pdf':
+                    try:
+                        import pdfplumber, re as _re
+                        with pdfplumber.open(doc.file.path) as pdf:
+                            if pdf.pages:
+                                p1_text = pdf.pages[0].extract_text() or ''
+                                lines = [ln.strip() for ln in p1_text.splitlines() if ln.strip()]
+                                for ln in lines[:10]:
+                                    low = ln.lower()
+                                    if not extracted_company and any(s in low for s in ('pvt. ltd', 'pvt ltd', 'private limited', 'limited', 'ltd.', 'llp')) and not low.startswith(('important:', 'document purpose', 'disclaimer')):
+                                        extracted_company = ln
+                                    fy_m = _re.search(r'\bFY\s*(20\d{2})\s*[-/–]\s*(\d{2}|20\d{2})\b', ln, _re.IGNORECASE)
+                                    if fy_m and not extracted_fy:
+                                        yr1 = fy_m.group(1)
+                                        yr2 = fy_m.group(2)[-2:]
+                                        extracted_fy = f"FY {yr1}-{yr2}"
+                                    cur_m = _re.search(r'\bCurrency\s*[:\-]\s*([A-Z]{3})\b', ln, _re.IGNORECASE)
+                                    if cur_m and not extracted_currency:
+                                        extracted_currency = cur_m.group(1).upper()
+                    except Exception as e:
+                        logger.warning(f"PDF metadata inspection failed for {doc.original_filename}: {e}")
             if extracted_company:
                 break
 
@@ -764,21 +944,90 @@ class AutomationOrchestratorService:
                     company.entity_type = EntityType.PUB_LTD
                 company.save(update_fields=['name', 'entity_type'])
 
-            if extracted_fy:
-                fy = engagement.financial_year
-                if fy.label != extracted_fy:
-                    fy.label = extracted_fy
-                    if extracted_start:
-                        fy.start_date = extracted_start
-                    if extracted_end:
-                        fy.end_date = extracted_end
-                    fy.save(update_fields=['label', 'start_date', 'end_date'])
-                if f"Statutory Audit {extracted_fy}" not in engagement.title:
-                    engagement.title = f"Statutory Audit {extracted_fy}"
-                    engagement.save(update_fields=['title'])
+            fy = engagement.financial_year
+            period_pending = fy.label.startswith('PEND-')
+            if period_pending:
+                detected = None
+                if extracted_start and extracted_end:
+                    detected_label = extracted_fy or format_period_label(extracted_start, extracted_end)
+                    detected = {
+                        'label': detected_label,
+                        'start_date': extracted_start,
+                        'end_date': extracted_end,
+                        'source_date_min': None,
+                        'source_date_max': None,
+                        'source_date_count': 0,
+                        'basis': 'explicit source metadata',
+                    }
+                    parsed_label_period = parse_indian_fy_label(extracted_fy) if extracted_fy else None
+                    if parsed_label_period and parsed_label_period != (extracted_start, extracted_end):
+                        return False, "Source financial-year label conflicts with its explicit period start/end dates. Review the source metadata."
+                elif extracted_start or extracted_end:
+                    return False, "Source metadata contains only one period boundary; provide both start and end dates or a recognizable FY label."
+                elif extracted_fy and parse_indian_fy_label(extracted_fy):
+                    parsed_start, parsed_end = parse_indian_fy_label(extracted_fy)
+                    detected = {
+                        'label': extracted_fy,
+                        'start_date': parsed_start,
+                        'end_date': parsed_end,
+                        'source_date_min': None,
+                        'source_date_max': None,
+                        'source_date_count': 0,
+                        'basis': 'source FY label',
+                    }
+                else:
+                    detected = derive_indian_fy_from_dates(source_transaction_dates())
+                    if detected:
+                        detected['basis'] = 'general-ledger transaction dates'
+                if not detected:
+                    return False, "Reporting period cannot be derived safely: select a financial year or provide General Ledger transaction dates all within one Indian FY."
+                fy.label = detected['label']
+                fy.start_date = detected['start_date']
+                fy.end_date = detected['end_date']
+                fy.save(update_fields=['label', 'start_date', 'end_date'])
+                engagement.title = f"Statutory Audit {fy.label}"
+                engagement.save(update_fields=['title'])
+                run.summary_metrics['period_detection'] = {
+                    'basis': detected['basis'],
+                    'financial_year': fy.label,
+                    'start_date': fy.start_date.isoformat(),
+                    'end_date': fy.end_date.isoformat(),
+                    'source_date_min': detected['source_date_min'].isoformat() if detected['source_date_min'] else None,
+                    'source_date_max': detected['source_date_max'].isoformat() if detected['source_date_max'] else None,
+                    'source_date_count': detected['source_date_count'],
+                }
+                run.save(update_fields=['summary_metrics'])
+            elif extracted_fy:
+                source_period = parse_indian_fy_label(extracted_fy)
+                if source_period and source_period != (fy.start_date, fy.end_date):
+                    return False, f"Source documents declare {extracted_fy}, but the selected engagement is {fy.label}. Resolve the period mismatch before processing."
+
+            if not period_pending:
+                out_of_period = [
+                    source_date for source_date in source_transaction_dates()
+                    if source_date < fy.start_date or source_date > fy.end_date
+                ]
+                if out_of_period:
+                    return False, (
+                        f"Selected reporting period {fy.start_date} to {fy.end_date} conflicts with "
+                        f"{len(out_of_period)} General Ledger transaction date(s), including "
+                        f"{min(out_of_period)} to {max(out_of_period)}. Confirm the reporting period and source data."
+                    )
 
             run.company = company
             run.save(update_fields=['company'])
+            if company.jurisdiction_code == 'ZZ' or company.functional_currency == 'XXX':
+                det_jur, det_curr = _detect_indian_scope_from_docs(context.get('documents', []), fy.label)
+                if company.jurisdiction_code == 'ZZ' and det_jur != 'ZZ':
+                    company.jurisdiction_code = det_jur
+                if company.functional_currency == 'XXX' and det_curr != 'XXX':
+                    company.functional_currency = det_curr
+                company.save(update_fields=['jurisdiction_code', 'functional_currency'])
+            if company.jurisdiction_code != 'IN' or company.functional_currency != 'INR':
+                return False, (
+                    f"The selected legal entity scope is {company.jurisdiction_code}/{company.functional_currency}. "
+                    "This installation supports India/INR only; verify and set jurisdiction and currency before processing."
+                )
             for doc in context['documents']:
                 doc.engagement = engagement
                 doc.save(update_fields=['engagement'])
@@ -791,18 +1040,61 @@ class AutomationOrchestratorService:
         if not company_name:
             company_name = f"Audit Client Entity ({run.run_id[-8:]})"
 
+        fy_label = extracted_fy or context.get('fy_hint')
+        if fy_label and not parse_indian_fy_label(fy_label):
+            return False, f"Financial-year label '{fy_label}' is not a supported Indian FY label; provide explicit period start/end dates."
+        selected_period = parse_indian_fy_label(fy_label) if fy_label else None
+        if extracted_start and extracted_end:
+            s_date, e_date = extracted_start, extracted_end
+            if selected_period and selected_period != (s_date, e_date):
+                return False, "Source financial-year label conflicts with its explicit period start/end dates. Review the source metadata."
+        elif selected_period:
+            s_date, e_date = selected_period
+        elif extracted_start or extracted_end:
+            return False, "Source metadata contains only one period boundary; provide both start and end dates or a recognizable FY label."
+        else:
+            detected = derive_indian_fy_from_dates(source_transaction_dates())
+            if not detected:
+                return False, "Reporting period cannot be derived safely: select a financial year or provide General Ledger transaction dates all within one Indian FY."
+            fy_label = detected['label']
+            s_date, e_date = detected['start_date'], detected['end_date']
+
+        det_jur, det_curr = _detect_indian_scope_from_docs(context.get('documents', []), fy_label)
         company = Company.objects.filter(name=company_name).first()
         if not company:
             company = Company.objects.create(
                 name=company_name,
-                cin='',
-                pan='',
-                gstin='',
-                entity_type=EntityType.PVT_LTD
+                cin=extracted_cin or '',
+                pan=extracted_pan or '',
+                gstin=extracted_gstin or '',
+                jurisdiction_code=det_jur,
+                functional_currency=det_curr,
+                entity_type=(
+                    EntityType.LLP if 'llp' in company_name.lower()
+                    else EntityType.PUB_LTD if ('limited' in company_name.lower() or 'ltd' in company_name.lower()) and 'pvt' not in company_name.lower() and 'private' not in company_name.lower()
+                    else EntityType.PVT_LTD
+                ),
+                created_by=run.initiated_by,
             )
-        fy_label = extracted_fy or context.get('fy_hint', 'FY 2025-26' if extracted_fy else 'FY 2024-25')
-        s_date = extracted_start or (date(2025, 4, 1) if '2025' in fy_label else date(2024, 4, 1))
-        e_date = extracted_end or (date(2026, 3, 31) if '2026' in fy_label else date(2025, 3, 31))
+        else:
+            changed_fields = []
+            if company.jurisdiction_code == 'ZZ' and det_jur != 'ZZ':
+                company.jurisdiction_code = det_jur
+                changed_fields.append('jurisdiction_code')
+            if company.functional_currency == 'XXX' and det_curr != 'XXX':
+                company.functional_currency = det_curr
+                changed_fields.append('functional_currency')
+            if extracted_cin and not company.cin:
+                company.cin = extracted_cin
+                changed_fields.append('cin')
+            if extracted_pan and not company.pan:
+                company.pan = extracted_pan
+                changed_fields.append('pan')
+            if extracted_gstin and not company.gstin:
+                company.gstin = extracted_gstin
+                changed_fields.append('gstin')
+            if changed_fields:
+                company.save(update_fields=changed_fields)
 
         fy, _ = company.financial_years.get_or_create(
             label=fy_label,
@@ -810,18 +1102,27 @@ class AutomationOrchestratorService:
         )
         engagement = Engagement.objects.filter(company=company, financial_year=fy).first()
         if not engagement:
+            req_audit = (run.summary_metrics or {}).get('requested_audit_type', EngagementType.STATUTORY)
+            if req_audit not in EngagementType.values:
+                req_audit = EngagementType.STATUTORY
             engagement = Engagement.objects.create(
                 company=company,
                 financial_year=fy,
-                title=f"Statutory Audit {fy_label}",
-                engagement_type=EngagementType.STATUTORY,
+                title=f"{req_audit.replace('_', ' ').title()} {fy_label}",
+                engagement_type=req_audit,
                 overall_materiality=Decimal('500000.00'),
                 lead_partner=run.initiated_by
             )
+            run.summary_metrics['calibrate_materiality'] = True
 
         run.company = company
         run.engagement = engagement
         run.save(update_fields=['company', 'engagement'])
+        if company.jurisdiction_code != 'IN' or company.functional_currency != 'INR':
+            return False, (
+                f"The selected legal entity scope is {company.jurisdiction_code}/{company.functional_currency}. "
+                "This installation supports India/INR only; verify and set jurisdiction and currency before processing."
+            )
 
         # Re-link documents to resolved engagement
         for doc in context['documents']:
@@ -831,7 +1132,149 @@ class AutomationOrchestratorService:
         # Clean up any legacy numeric-named ledger accounts for this company to ensure pure clean names
         LedgerAccount.objects.filter(company=company, name__regex=r'^\d+$').delete()
 
-        return True, f"Normalized entity profile to '{company.name}' ({fy.label})."
+        if not run.summary_metrics.get('period_detection'):
+            run.summary_metrics['period_detection'] = {
+                'basis': 'selected period' if selected_period or extracted_start else 'source transaction dates',
+                'financial_year': fy.label,
+                'start_date': fy.start_date.isoformat(),
+                'end_date': fy.end_date.isoformat(),
+            }
+            run.save(update_fields=['summary_metrics'])
+        return True, f"Normalized entity profile to '{company.name}' ({fy.label}) using a recorded reporting-period basis."
+
+    @classmethod
+    def _apply_business_scale_tier_and_scope(
+        cls,
+        run: ProcessingRun,
+        engagement: Engagement,
+        fin_stmts: dict,
+        details: list,
+    ) -> str:
+        """
+        Determines entity scale (Tier 1..4) from Turnover, Assets, and Legal Form when
+        requested_business_tier is AUTO, preserves explicit manual overrides, syncs
+        EngagementWorkflowConfig required documents, and calibrates default SA 320 materiality.
+        """
+        rev_turnover = Decimal(fin_stmts['profit_and_loss']['revenue_from_operations'])
+        tot_assets = Decimal(fin_stmts['balance_sheet']['assets']['total_assets'])
+        c_name = engagement.company.name.lower()
+        e_type = engagement.company.entity_type
+
+        if (
+            rev_turnover >= Decimal('2500000000.00')
+            or tot_assets >= Decimal('1000000000.00')
+            or e_type == EntityType.PUB_LTD
+            or (('limited' in c_name or 'ltd' in c_name) and 'pvt' not in c_name and 'private' not in c_name and 'llp' not in c_name)
+        ):
+            detected_tier = BusinessTier.TIER_4_ENTERPRISE
+        elif rev_turnover >= Decimal('100000000.00') or tot_assets >= Decimal('50000000.00') or 'pvt' in c_name or 'private' in c_name:
+            detected_tier = BusinessTier.TIER_3_MID
+        elif rev_turnover >= Decimal('20000000.00') or e_type == EntityType.LLP or 'llp' in c_name:
+            detected_tier = BusinessTier.TIER_2_SME
+        else:
+            detected_tier = BusinessTier.TIER_1_SMALL
+
+        metrics = dict(run.summary_metrics or {})
+        requested_tier = metrics.get('requested_business_tier', 'AUTO')
+        if requested_tier in BusinessTier.values:
+            effective_tier = requested_tier
+            scale_mode = 'MANUAL'
+        else:
+            effective_tier = detected_tier
+            scale_mode = 'AUTO'
+
+        if engagement.company.business_tier != effective_tier:
+            engagement.company.business_tier = effective_tier
+            engagement.company.save(update_fields=['business_tier'])
+
+        # Sync required document checklist & statutory workflow config with active tier
+        matrix = EngagementWorkflowConfig.get_document_matrix_for(
+            entity_type=e_type,
+            business_tier=effective_tier,
+            engagement_type=engagement.engagement_type,
+        )
+        uploaded_types = set(run.documents.values_list('document_type', flat=True))
+        cat_to_doc_types = {
+            'CORE_TB': {DocumentType.TRIAL_BALANCE},
+            'CORE_GL': {DocumentType.GENERAL_LEDGER},
+            'BANK': {DocumentType.BANK_STATEMENT},
+            'ASSETS': {DocumentType.FIXED_ASSET_REGISTER},
+            'RECEIVABLES': {DocumentType.SUBLEDGER_AGING, DocumentType.SALES_REGISTER},
+            'PAYABLES': {DocumentType.SUBLEDGER_AGING, DocumentType.PURCHASE_REGISTER},
+            'STATUTORY_DUES': {DocumentType.GSTR_2B, DocumentType.GSTR_3B, DocumentType.GSTR_1, DocumentType.TDS_26AS, DocumentType.STATUTORY_CHALLAN},
+        }
+        synced_docs = []
+        for item in matrix:
+            cat = item.get('category', '')
+            expected_types = cat_to_doc_types.get(cat, set())
+            is_received = bool(uploaded_types.intersection(expected_types))
+            synced_docs.append({
+                'title': item['title'],
+                'category': cat,
+                'mandatory': bool(item.get('mandatory', False)),
+                'description': item.get('description', ''),
+                'status': 'RECEIVED' if is_received else 'PENDING',
+            })
+
+        is_corporate = e_type in [EntityType.PVT_LTD, EntityType.PUB_LTD]
+        config, created = EngagementWorkflowConfig.objects.get_or_create(
+            engagement=engagement,
+            defaults={
+                'scope_description': f"{engagement.engagement_type.replace('_', ' ').title()} engagement ({effective_tier}).",
+                'applicable_framework': 'COMPANIES_ACT_2013' if is_corporate else 'INCOME_TAX_ACT_1961',
+                'caro_applicable': engagement.engagement_type == EngagementType.STATUTORY and is_corporate,
+                'form_3cd_applicable': engagement.engagement_type in [EngagementType.STATUTORY, EngagementType.TAX_AUDIT],
+                'form_type': '3CA' if is_corporate else '3CB',
+                'msmed_applicable': True,
+                'schedule_iii_division': 'DIVISION_I' if is_corporate else 'NOT_APPLICABLE',
+                'required_documents': synced_docs,
+                'milestones': {'planning': 'COMPLETED', 'risk_assessment': 'COMPLETED', 'fieldwork': 'IN_PROGRESS', 'final_review': 'PENDING'},
+                'completion_criteria': {'all_wps_approved': False, 'zero_critical_exceptions': False, 'tb_balanced': True},
+                'completion_status': 'IN_PROGRESS',
+            },
+        )
+        if not created:
+            config.required_documents = synced_docs
+            config.save(update_fields=['required_documents'])
+
+        # Auto-calibrate SA 320 materiality only for auto-initialized engagements (never clobber partner-set figures)
+        if metrics.get('calibrate_materiality') and (rev_turnover > 0 or tot_assets > 0):
+            if rev_turnover > 0:
+                bench_name = 'TURNOVER'
+                bench_amt = rev_turnover
+                pct = Decimal('0.50') if effective_tier == BusinessTier.TIER_4_ENTERPRISE else Decimal('1.00')
+            else:
+                bench_name = 'TOTAL_ASSETS'
+                bench_amt = tot_assets
+                pct = Decimal('1.00')
+            overall = max((bench_amt * pct / Decimal('100.00')).quantize(Decimal('0.01')), Decimal('25000.00'))
+            engagement.materiality_benchmark = bench_name
+            engagement.benchmark_percentage = pct
+            engagement.overall_materiality = overall
+            engagement.performance_materiality = (overall * Decimal('0.75')).quantize(Decimal('0.01'))
+            engagement.clearly_trivial_threshold = (overall * Decimal('0.05')).quantize(Decimal('0.01'))
+            engagement.save(update_fields=[
+                'materiality_benchmark', 'benchmark_percentage',
+                'overall_materiality', 'performance_materiality', 'clearly_trivial_threshold',
+            ])
+
+        metrics.update({
+            'business_tier': effective_tier,
+            'auto_detected_business_tier': detected_tier,
+            'scale_detection_mode': scale_mode,
+            'turnover_inr': str(rev_turnover),
+            'total_assets_inr': str(tot_assets),
+            'overall_materiality': str(engagement.overall_materiality),
+            'required_document_count': len(synced_docs),
+        })
+        run.summary_metrics = metrics
+        run.save(update_fields=['summary_metrics'])
+
+        if scale_mode == 'AUTO':
+            details.append(f"Auto-Detected Scale: {effective_tier} (Turnover ₹{rev_turnover:,.2f}, Assets ₹{tot_assets:,.2f})")
+        else:
+            details.append(f"Applied Manual Scale: {effective_tier} (Auto-Detected: {detected_tier})")
+        return effective_tier
 
     # -------------------------------------------------------------
     # STAGE 7: ACCOUNTING_CALCULATIONS
@@ -847,13 +1290,21 @@ class AutomationOrchestratorService:
         details = []
         if tb_doc:
             records = tb_doc.extracted_records.all()
-            tb_rows = [r.normalized_data or r.raw_data for r in records]
+            tb_rows = []
+            for r in records:
+                row = dict(r.normalized_data or r.raw_data or {})
+                row['_source_reference'] = f"{tb_doc.original_filename}:record:{r.pk}"
+                row['_source_location'] = r.source_location or {}
+                tb_rows.append(row)
             tb_res = TrialBalanceService.calculate_trial_balance(
                 rows=tb_rows,
                 as_of_date=engagement.financial_year.end_date,
                 engagement=engagement,
                 document=tb_doc
             )
+            if tb_res.get('invalid_amount_rows'):
+                sample_refs = ', '.join(str(item['source_reference']) for item in tb_res['invalid_amount_rows'][:10])
+                return False, f"Trial Balance contains invalid debit/credit values. Correct source rows before processing: {sample_refs}"
             bal_str = "BALANCED" if tb_res['is_balanced'] else f"UNBALANCED (Variance: ₹{tb_res['difference_amount']})"
             details.append(f"Trial Balance {bal_str}")
 
@@ -864,28 +1315,8 @@ class AutomationOrchestratorService:
             fin_stmts = TrialBalanceService.compile_financial_statements(tb_rows)
             run.summary_metrics['schedule_iii_financial_statements'] = fin_stmts
 
-            # 2. Automated Business Scale Tier Detection (Turnover, Assets, Entity Form)
-            from apps.companies.models import BusinessTier
-            rev_turnover = Decimal(fin_stmts['profit_and_loss']['revenue_from_operations'])
-            tot_assets = Decimal(fin_stmts['balance_sheet']['assets']['total_assets'])
-            c_name = engagement.company.name.lower()
-
-            # Enterprise scale: Turnover >= 250 Cr or Assets >= 100 Cr or Public Ltd (Reliance scale)
-            if rev_turnover >= Decimal('2500000000.00') or tot_assets >= Decimal('1000000000.00') or (('limited' in c_name or 'ltd' in c_name) and 'pvt' not in c_name and 'private' not in c_name):
-                detected_tier = BusinessTier.TIER_4_ENTERPRISE
-            elif rev_turnover >= Decimal('100000000.00') or tot_assets >= Decimal('50000000.00') or 'pvt' in c_name or 'private' in c_name:
-                detected_tier = BusinessTier.TIER_3_MID
-            elif rev_turnover >= Decimal('20000000.00') or 'llp' in c_name:
-                detected_tier = BusinessTier.TIER_2_SME
-            else:
-                detected_tier = BusinessTier.TIER_1_SMALL
-
-            engagement.company.business_tier = detected_tier
-            engagement.company.save(update_fields=['business_tier'])
-            run.summary_metrics['auto_detected_business_tier'] = detected_tier
-            run.summary_metrics['turnover_inr'] = str(rev_turnover)
-            run.summary_metrics['total_assets_inr'] = str(tot_assets)
-            details.append(f"Auto-Detected Scale: {detected_tier}")
+            # 2. Business Scale Tier Detection, Scope Sync & SA 320 Materiality Calibration
+            cls._apply_business_scale_tier_and_scope(run, engagement, fin_stmts, details)
 
         if gl_doc:
             records = gl_doc.extracted_records.all()
@@ -898,7 +1329,13 @@ class AutomationOrchestratorService:
 
         if far_doc:
             records = far_doc.extracted_records.all()
-            far_records = [{**(r.raw_data or {}), **(r.normalized_data or {})} for r in records]
+            far_records = [
+                {
+                    **(r.raw_data or {}), **(r.normalized_data or {}),
+                    '_source_reference': f"{far_doc.original_filename}:{r.source_location}",
+                }
+                for r in records
+            ]
             far_res = FixedAssetAuditEngine.import_and_validate_far(engagement, far_records, document=far_doc)
             details.append(f"Validated {far_res['total_assets']} Fixed Assets (Gross: ₹{far_res['total_gross_block']})")
         elif tb_doc:
@@ -906,21 +1343,12 @@ class AutomationOrchestratorService:
                 company=engagement.company,
                 coa__schedule_iii_group=ScheduleIIIGroup.PPE
             ).exclude(name__icontains='accumulated')
-            if ppe_accounts.exists() and not FixedAsset.objects.filter(engagement=engagement).exists():
+            if ppe_accounts.exists() and not FixedAsset.objects.filter(engagement=engagement).exclude(asset_id__startswith='TB-FA-').exists():
+                FixedAsset.objects.filter(engagement=engagement, asset_id__startswith='TB-FA-').delete()
                 synthesized_far = []
                 for idx, acc in enumerate(ppe_accounts, start=1):
                     if acc.closing_balance > 0:
-                        name_lower = acc.name.lower()
-                        if any(w in name_lower for w in ['computer', 'laptop', 'macbook', 'server', 'desktop']):
-                            cat = 'COMPUTERS & SERVERS'
-                        elif any(w in name_lower for w in ['building', 'office building', 'factory building', 'land']):
-                            cat = 'BUILDINGS (RCC)'
-                        elif any(w in name_lower for w in ['furniture', 'fixture']):
-                            cat = 'FURNITURE & FIXTURES'
-                        elif any(w in name_lower for w in ['vehicle', 'car', 'truck']):
-                            cat = 'VEHICLES'
-                        else:
-                            cat = 'PLANT & MACHINERY'
+                        cat = FixedAssetAuditEngine.normalize_asset_category(acc.name) or 'PLANT & MACHINERY'
                         synthesized_far.append({
                             'asset_id': f"TB-FA-{acc.code or str(idx).zfill(4)}",
                             'asset_name': acc.name,
@@ -1004,7 +1432,9 @@ class AutomationOrchestratorService:
 
         # 1. Bank Reconciliation
         bank_doc = next((d for d in context['documents'] if d.document_type == DocumentType.BANK_STATEMENT), None)
-        gl_doc = next((d for d in context['documents'] if d.document_type == DocumentType.GENERAL_LEDGER), None)
+        gl_doc = next((d for d in context['documents'] if d.document_type == DocumentType.GENERAL_LEDGER), None) or (
+            Document.objects.filter(engagement=engagement, document_type=DocumentType.GENERAL_LEDGER).order_by('-id').first()
+        )
         if bank_doc:
             records = bank_doc.extracted_records.all()
             bank_items = []
@@ -1093,7 +1523,15 @@ class AutomationOrchestratorService:
 
             # Derive starting Cashbook closing balance dynamically from Ledger or Trial Balance (SA 505)
             bank_acc = engagement.company.ledger_accounts.filter(
-                models.Q(code='100100') | models.Q(coa__schedule_iii_group='CASH_CASH_EQUIVALENTS') | models.Q(name__icontains='bank')
+                models.Q(code='100100')
+                | models.Q(coa__schedule_iii_group=ScheduleIIIGroup.CASH_EQUIVALENTS)
+                | (
+                    models.Q(name__icontains='bank')
+                    & ~models.Q(name__icontains='charges')
+                    & ~models.Q(name__icontains='loan')
+                    & ~models.Q(name__icontains='overdraft')
+                    & ~models.Q(name__icontains='interest')
+                )
             ).first()
             starting_bal = Decimal('0.00')
             if bank_acc and bank_acc.closing_balance > Decimal('0.00'):
@@ -1134,6 +1572,9 @@ class AutomationOrchestratorService:
         # 2. GST ITC Reconciliation (Purchase Register vs GSTR-2B)
         purchase_doc = next((d for d in context['documents'] if d.document_type == DocumentType.PURCHASE_REGISTER), None)
         gstr2b_doc = next((d for d in context['documents'] if d.document_type == DocumentType.GSTR_2B), None)
+        if purchase_doc or gstr2b_doc:
+            purchase_doc = purchase_doc or Document.objects.filter(engagement=engagement, document_type=DocumentType.PURCHASE_REGISTER).order_by('-id').first()
+            gstr2b_doc = gstr2b_doc or Document.objects.filter(engagement=engagement, document_type=DocumentType.GSTR_2B).order_by('-id').first()
         if purchase_doc and gstr2b_doc:
             p_rows = [r.normalized_data or r.raw_data for r in purchase_doc.extracted_records.all()]
             g_rows = [r.normalized_data or r.raw_data for r in gstr2b_doc.extracted_records.all()]
@@ -1146,17 +1587,26 @@ class AutomationOrchestratorService:
             )
             recon_notes.append(f"GST ITC: {gst_run.matched_count} matched (Status: {gst_run.status})")
 
-        # 2. Fixed Assets & Dual Depreciation
+        # 2. Fixed Assets & Dual Depreciation (already imported with _source_reference in Stage 7; summarize here)
         far_doc = next((d for d in context['documents'] if d.document_type == DocumentType.FIXED_ASSET_REGISTER), None)
         if far_doc:
-            records = far_doc.extracted_records.all()
-            far_rows = [r.normalized_data or r.raw_data for r in records]
-            far_res = FixedAssetAuditEngine.import_and_validate_far(
-                engagement=engagement,
-                far_records=far_rows,
-                document=far_doc
-            )
-            recon_notes.append(f"FAR: Gross ₹{far_res['total_gross_block']}, Sch II ₹{far_res['recalculated_schedule_ii_depreciation']}")
+            far_qs = FixedAsset.objects.filter(engagement=engagement)
+            if far_qs.exists():
+                tot_gross = sum((fa.original_cost for fa in far_qs), Decimal('0.00'))
+                tot_sch_ii = sum((fa.sch_ii_depreciation for fa in far_qs), Decimal('0.00'))
+                recon_notes.append(f"FAR: Gross ₹{tot_gross}, Sch II ₹{tot_sch_ii}")
+            else:
+                records = far_doc.extracted_records.all()
+                far_rows = [
+                    {**(r.raw_data or {}), **(r.normalized_data or {}), '_source_reference': f"{far_doc.original_filename}:{r.source_location}"}
+                    for r in records
+                ]
+                far_res = FixedAssetAuditEngine.import_and_validate_far(
+                    engagement=engagement,
+                    far_records=far_rows,
+                    document=far_doc
+                )
+                recon_notes.append(f"FAR: Gross ₹{far_res['total_gross_block']}, Sch II ₹{far_res['recalculated_schedule_ii_depreciation']}")
 
         # 3. Subledger Creditors & Section 43B(h) MSME
         sub_doc = next((d for d in context['documents'] if d.document_type == DocumentType.SUBLEDGER_AGING), None)
@@ -1240,14 +1690,56 @@ class AutomationOrchestratorService:
                 'execution_logic_name': "caro_2020_audit"
             }
         )
+        caro_review_cnt = sum(
+            1 for sc in stat_clauses
+            if getattr(sc, 'compliance_status', getattr(sc, 'status', None))
+            in ('REVIEW_REQUIRED', 'NON_COMPLIANT', 'EXCEPTION_NOTED', 'EXCEPTION_OPEN', 'ADVERSE', 'QUALIFIED')
+        )
         ProcedureExecution.objects.update_or_create(
             engagement=engagement,
             procedure=proc_caro,
             defaults={
-                'status': ProcedureStatus.PASSED_NO_EXCEPTIONS,
-                'summary_findings': f"Evaluated {len(stat_clauses)} statutory clauses under CARO 2020 and Form 3CD."
+                'status': ProcedureStatus.REVIEW_REQUIRED if caro_review_cnt > 0 else ProcedureStatus.PASSED_NO_EXCEPTIONS,
+                'exceptions_count': caro_review_cnt,
+                'summary_findings': (
+                    f"Evaluated {len(stat_clauses)} statutory clauses under CARO 2020 and Form 3CD; "
+                    f"{caro_review_cnt} clause(s) require evidence/auditor review."
+                    if caro_review_cnt > 0 else
+                    f"Evaluated {len(stat_clauses)} statutory clauses under CARO 2020 and Form 3CD."
+                )
             }
         )
+
+        # 4. Execute core substantive & statutory procedures (Cut-off, 40A(3), TDS, CARO PPE, Benford, Statutory Dues)
+        from apps.audit.services import AuditProcedureRunner
+        AuditProcedureRunner.ensure_default_procedures()
+        has_txns = LedgerTransaction.objects.filter(engagement=engagement).exists()
+        if has_txns:
+            for p_code, fn in (
+                ('PROC-CUTOFF-01', AuditProcedureRunner.execute_cutoff_testing),
+                ('PROC-CASH-40A3', AuditProcedureRunner.execute_cash_40a3_testing),
+                ('PROC-TDS-34', AuditProcedureRunner.execute_tds_testing),
+            ):
+                proc_obj = AuditProcedure.objects.filter(code=p_code).first()
+                if proc_obj:
+                    exec_obj, _ = ProcedureExecution.objects.get_or_create(engagement=engagement, procedure=proc_obj)
+                    fn(engagement, exec_obj)
+
+        caro_ppe_proc = AuditProcedure.objects.filter(code='PROC-CARO-PPE').first()
+        if caro_ppe_proc:
+            caro_ppe_exec, _ = ProcedureExecution.objects.get_or_create(engagement=engagement, procedure=caro_ppe_proc)
+            AuditProcedureRunner.execute_caro_ppe_testing(engagement, caro_ppe_exec)
+
+        if LedgerTransaction.objects.filter(engagement=engagement).count() >= 30:
+            benford_proc = AuditProcedure.objects.filter(code='PROC-BENFORD-01').first()
+            if benford_proc:
+                benford_exec, _ = ProcedureExecution.objects.get_or_create(engagement=engagement, procedure=benford_proc)
+                AuditProcedureRunner.execute_benford_testing(engagement, benford_exec)
+        if Document.objects.filter(engagement=engagement, document_type=DocumentType.STATUTORY_CHALLAN).exists():
+            dues_proc = AuditProcedure.objects.filter(code='PROC-CARO-DUES').first()
+            if dues_proc:
+                dues_exec, _ = ProcedureExecution.objects.get_or_create(engagement=engagement, procedure=dues_proc)
+                AuditProcedureRunner.execute_statutory_dues_testing(engagement, dues_exec)
 
         return True, f"Executed statutory and substantive procedures (Completeness, Accuracy, Form 3CD, and {len(stat_clauses)} CARO/Tax clauses)."
 
@@ -1257,6 +1749,57 @@ class AutomationOrchestratorService:
     @classmethod
     def _stage_exception_generation(cls, run: ProcessingRun, context: dict) -> tuple[bool, str]:
         engagement = run.engagement
+        from apps.accounting.models import Transaction
+        from apps.audit.statutory_datasets import detect_gst_blocked_credit, match_tds_section
+
+        # Scan engagement transactions against inbuilt GST Sec 17(5) & TDS Section Master datasets
+        ExceptionItem.objects.filter(
+            engagement=engagement,
+            rule_code__in=["RULE_GST_BLOCKED_CREDIT_17_5", "RULE_TDS_SECTION_THRESHOLD"],
+        ).delete()
+
+        txns = Transaction.objects.select_related('ledger_account').filter(engagement=engagement)
+        for txn in txns:
+            amt = txn.debit_amount if txn.debit_amount > Decimal('0.00') else txn.credit_amount
+            if amt <= Decimal('0.00'):
+                continue
+            desc = f"{txn.ledger_account.name} {txn.narration or ''}"
+
+            gst_hit = detect_gst_blocked_credit(desc)
+            if gst_hit and ('gst' in desc.lower() or 'itc' in desc.lower() or 'input' in desc.lower()):
+                ExceptionItem.objects.create(
+                    engagement=engagement,
+                    related_transaction=txn,
+                    rule_code="RULE_GST_BLOCKED_CREDIT_17_5",
+                    title=f"Blocked GST ITC ({gst_hit['clause']} - {gst_hit['category']}): {txn.voucher_number}",
+                    category="GST_COMPLIANCE",
+                    severity=ExceptionSeverity.HIGH,
+                    amount_involved=amt,
+                    explanation=f"{gst_hit['reason']} Detected on '{txn.ledger_account.name}' (₹{amt}).",
+                    recommended_action="Reverse ineligible ITC in GSTR-3B Table 4(B)(1) and expense to P&L.",
+                    source_reference=txn.source_reference or f"Vch_{txn.voucher_number}",
+                )
+
+            tds_hit = match_tds_section(desc)
+            if tds_hit:
+                thresh = tds_hit.get('single_threshold') or Decimal('0.00')
+                if thresh <= Decimal('0.00'):
+                    thresh = tds_hit.get('annual_threshold') or Decimal('30000.00')
+                if amt > thresh and 'tds' not in (txn.narration or '').lower():
+                    rate_str = f"{tds_hit['rate_others']}%" if tds_hit.get('rate_others') is not None else "Slab"
+                    ExceptionItem.objects.create(
+                        engagement=engagement,
+                        related_transaction=txn,
+                        rule_code="RULE_TDS_SECTION_THRESHOLD",
+                        title=f"TDS Review u/s {tds_hit['section']} ({tds_hit['title']}): {txn.voucher_number}",
+                        category="TAX_AUDIT_3CD",
+                        severity=ExceptionSeverity.MEDIUM,
+                        amount_involved=amt,
+                        explanation=f"Transaction of ₹{amt} on '{txn.ledger_account.name}' exceeds Sec {tds_hit['section']} threshold (₹{thresh}, rate {rate_str}) with no TDS narration.",
+                        recommended_action="Verify Form 26Q/24Q deduction & challan, or compute 30% disallowance u/s 40(a)(ia).",
+                        source_reference=txn.source_reference or f"Vch_{txn.voucher_number}",
+                    )
+
         excs = engagement.exceptions.all()
         critical_count = excs.filter(severity=ExceptionSeverity.CRITICAL).count()
         high_count = excs.filter(severity=ExceptionSeverity.HIGH).count()
@@ -1266,26 +1809,26 @@ class AutomationOrchestratorService:
         if dep_exc and dep_exc.amount_involved > Decimal('0.00'):
             from apps.reporting.models import ProposedAdjustment, AdjustmentStatus
             from apps.audit.models import ExceptionStatus
-            aje, _ = ProposedAdjustment.objects.update_or_create(
-                engagement=engagement,
-                adjustment_number="AJE-01",
-                defaults={
-                    'title': "Depreciation Adjustment (Schedule II Recalculation)",
-                    'reason': "To align unrecorded book depreciation with Companies Act 2013 Schedule II SLM recalculation.",
-                    'status': AdjustmentStatus.PROPOSED,
-                    'is_posted': False,
-                    'posted_at': None,
-                    'journal_entries': [
+            aje = engagement.adjustments.filter(adjustment_number__in=["AJE-01", "AJE-DEP-01"]).first()
+            if not aje:
+                aje = ProposedAdjustment.objects.create(
+                    engagement=engagement,
+                    adjustment_number="AJE-01",
+                    title="Depreciation Adjustment (Schedule II Recalculation)",
+                    reason="To align book depreciation with Companies Act 2013 Schedule II SLM recalculation.",
+                    status=AdjustmentStatus.PROPOSED,
+                    is_posted=False,
+                    posted_at=None,
+                    journal_entries=[
                         {'account': 'Depreciation Expense (P&L)', 'debit': str(dep_exc.amount_involved), 'credit': '0.00'},
                         {'account': 'Accumulated Depreciation (PPE)', 'debit': '0.00', 'credit': str(dep_exc.amount_involved)}
                     ],
-                    'total_debit': dep_exc.amount_involved,
-                    'total_credit': dep_exc.amount_involved,
-                    'is_balanced': True,
-                    'pnl_impact': -dep_exc.amount_involved,
-                }
-            )
-            dep_exc.status = ExceptionStatus.AJE_PROPOSED
+                    total_debit=dep_exc.amount_involved,
+                    total_credit=dep_exc.amount_involved,
+                    is_balanced=True,
+                    pnl_impact=-dep_exc.amount_involved,
+                )
+            dep_exc.status = ExceptionStatus.AJE_POSTED if aje.is_posted else ExceptionStatus.AJE_PROPOSED
             dep_exc.resolution_notes = f"AJE {aje.adjustment_number} drafted and proposed for review. Awaiting auditor approval and ledger posting."
             dep_exc.save(update_fields=['status', 'resolution_notes'])
 
@@ -1302,12 +1845,20 @@ class AutomationOrchestratorService:
         from apps.reporting.models import WorkpaperStatus
 
         created_wps = WorkpaperDraftingService.draft_workpapers(engagement)
+        is_reviewer_initiator = bool(
+            preparer and (
+                preparer.is_superuser
+                or preparer.is_staff
+                or getattr(getattr(preparer, 'profile', None), 'role', None) in {'PARTNER', 'ADMIN'}
+            )
+        )
         for wp in created_wps:
             wp.status = WorkpaperStatus.READY_FOR_REVIEW
-            wp.evidence_verified = True
+            # Draft generation is not evidence verification or auditor sign-off.
+            wp.evidence_verified = False
             wp.approved_at = None
             wp.review_comments = "Workpaper compiled by Captrix Engine. Ready for Engagement Partner sign-off."
-            if preparer and not wp.preparer:
+            if preparer and not is_reviewer_initiator and not wp.preparer:
                 wp.preparer = preparer
             wp.save()
 
@@ -1451,7 +2002,8 @@ class AutomationOrchestratorService:
         tb = engagement.trial_balances.first()
 
         # Final Status Decision
-        if crit_count > 0:
+        has_accounting_data = bool(tb is not None or engagement.company.ledger_accounts.exists())
+        if crit_count > 0 or not has_accounting_data:
             run.status = ProcessingRunStatus.REVIEW_REQUIRED
         else:
             run.status = ProcessingRunStatus.COMPLETED

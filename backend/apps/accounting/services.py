@@ -5,7 +5,331 @@ from decimal import Decimal
 from datetime import datetime, date
 from collections import defaultdict
 from .models import TrialBalanceSnapshot, Transaction, LedgerAccount, ChartOfAccounts, ScheduleIIIGroup, AccountType, VoucherType
+from .coa_datasets import INDUSTRY_COA_TRAINING_DATASET
 from apps.ingestion.parsers import parse_indian_amount
+
+_VALID_SCHEDULE_III_GROUPS = frozenset(ScheduleIIIGroup.values)
+
+def _compile_substrings(*terms: str) -> re.Pattern:
+    return re.compile('|'.join(re.escape(t) for t in terms))
+
+_NAME_PUNCT_TRANS = str.maketrans({'-': ' ', '/': ' ', '&': ' ', '(': ' ', ')': ' ', '.': ' '})
+_PAYABLE_TERM_RX = _compile_substrings('payable', 'due', 'accrued', 'outstanding', 'liability', 'deduction')
+_ADVANCE_TERM_RX = _compile_substrings('advance', 'prepaid', 'deposit', 'receivable')
+
+# Precompiled patterns & sets for classify_schedule_iii (exact preservation of precedence and keywords)
+_S0_CONTRA_DEPR_RX = _compile_substrings('accumulated depreciation', 'provision for depreciation', 'contra asset')
+_S0_DEPR_RX = _compile_substrings('depreciation', 'amortization', 'amortisation', 'depreciation & amortization')
+_S0_TAX_EXP_RX = _compile_substrings('income tax expense', 'current tax expense', 'corporate tax expense', 'income tax provision expense')
+_S0B_FIN_COST_RX = _compile_substrings(
+    'interest on loan', 'interest on bank loan', 'interest on term loan', 'interest on borrowing',
+    'interest on od', 'interest on cc', 'interest on cash credit', 'interest paid', 'interest expense',
+    'bank charges', 'bank fee', 'finance charge', 'finance charges', 'finance costs', 'bank commission',
+    'loan processing charges', 'loan processing fee', 'cheque return charges', 'cheque bounce charges',
+    'lc charges', 'bank guarantee charges', 'bill discounting charges', 'interest on msme', 'msme interest'
+)
+_S0B_INT_BORROW_WORDS = frozenset(('loan', 'cc', 'od', 'borrowing', 'term', 'debenture', 'msme'))
+_S0B_INT_INC_WORDS = frozenset(('income', 'received', 'accrued', 'receivable'))
+_S0B_PROC_BANK_RX = _compile_substrings('bank', 'loan', 'credit', 'finance')
+_S0C_COGS_RX = _compile_substrings(
+    'cost of materials', 'cost of material', 'cost of goods sold', 'cogs',
+    'raw material purchase', 'raw materials purchase', 'raw material consumed',
+    'trading purchase', 'purchase of stock-in-trade', 'purchases - trading',
+    'freight inward', 'carriage inward', 'cartage inward', 'transport inward',
+    'customs duty', 'import duty', 'clearing & forwarding inward', 'octroi inward',
+    'loading and unloading', 'hamali', 'coolie & cartage', 'direct expenses',
+    'manufacturing expenses', 'factory wages', 'factory rent', 'factory power', 'power & fuel',
+    'job work charges paid', 'processing charges'
+)
+_S0C_NOT_ASSET_WORDS = frozenset(('asset', 'fixed', 'equipment'))
+_S0C_GOODS_WORDS = frozenset(('goods', 'trading', 'material', 'materials', 'stock'))
+_S0C_OUTWARD_RX = _compile_substrings('outward', 'delivery', 'sales')
+
+_S1_EXP_WORDS = frozenset(('expense', 'charge', 'cost', 'paid'))
+_S1_EXP_WORDS_B = frozenset(('expense', 'cost', 'charge'))
+_S1A_LT_PROV_RX = _compile_substrings('long term gratuity', 'long-term gratuity', 'provision for gratuity', 'gratuity provision (long term)')
+_S1B_ST_PROV_RX = _compile_substrings(
+    'provision for tax', 'tax provision', 'provision for income tax', 'current tax provision',
+    'provision for bonus', 'provision for leave encashment', 'provision for expenses',
+    'provision for warranties', 'provision for doubtful debts', 'provision for bad debts',
+    'provision for expected credit loss', 'ecl provision'
+)
+_S1C_TRADE_PAY_RX = _compile_substrings(
+    'sundry creditor', 'sundry creditors', 'trade creditor', 'trade creditors',
+    'trade payable', 'trade payables', 'accounts payable', 'vendor payable',
+    'suppliers payable', 'creditor for goods', 'creditor for supplies', 'creditor for purchase',
+    'msme creditor', 'msme payable', 'micro enterprise', 'small enterprise', 'bills payable', 'acceptances',
+    'supplier', 'suppliers', 'vendor', 'vendors', 'creditor', 'creditors'
+)
+_S1C_ADV_VENDOR_RX = _compile_substrings('advance to', 'advance against', 'prepaid')
+_S1D_PF_RX = _compile_substrings('provident fund', 'pf', 'epf')
+_S1D_ESI_RX = _compile_substrings('esi', 'esic')
+_S1D_PT_RX = _compile_substrings('professional tax', ' pt ')
+_S1D_LWF_RX = _compile_substrings('labour welfare fund', ' lwf ')
+_S1D_TDS_RX = _compile_substrings('tds', 'tcs', 'withholding tax')
+_S1D_GST_OUT_RX = _compile_substrings('gst payable', 'output gst', 'output cgst', 'output sgst', 'output igst', 'output utgst', 'rcm payable', 'reverse charge payable')
+_S1D_PAYABLE_SUB_RX = _compile_substrings(
+    'salary', 'salaries', 'wages', 'bonus', 'incentive', 'stipend', 'gratuity',
+    'leave encashment', 'reimbursement', 'director remuneration', 'partner salary',
+    'audit fee', 'expenses', 'charges', 'rent', 'electricity', 'telephone',
+    'subcontractor', 'consulting fee'
+)
+_S1D_STATUTORY_RX = _compile_substrings('duties & taxes', 'duties and taxes', 'statutory', 'tax deduction')
+_S1D_ADV_CUST_RX = _compile_substrings(
+    'advance from customer', 'customer advance', 'unearned revenue', 'deferred revenue',
+    'advance billing', 'income received in advance', 'retention money payable',
+    'security deposit received', 'security deposit payable'
+)
+
+_S2_ST_LOANS_RX = _compile_substrings(
+    'staff advance', 'advance to staff', 'employee advance', 'staff loan', 'festival advance',
+    'salary advance', 'travel advance', 'imprest advance', 'short term advance', 'short term loan given',
+    'loan to director', 'loan to employee'
+)
+_S2_OCA_RX = _compile_substrings(
+    'gst input', 'input gst', 'input cgst', 'input sgst', 'input igst', 'input utgst',
+    'input tax credit', 'itc', 'gst credit', 'electronic cash ledger', 'gst electronic cash ledger',
+    'electronic credit ledger', 'gst electronic credit ledger', 'cash ledger', 'credit ledger',
+    'tds receivable', 'tcs receivable', 'advance tax', 'advance income tax', 'income tax paid',
+    'advance tax paid', 'self assessment tax', 'income tax refund', 'mat credit',
+    'advance to vendor', 'advance to supplier', 'supplier advance', 'vendor advance',
+    'advance against purchase', 'accrued interest', 'interest accrued'
+)
+_S2_PREPAID_RX = _compile_substrings('prepaid expense', 'prepaid expenses', 'prepaid insurance', 'prepaid rent', 'prepaid software', 'prepaid amc')
+
+_S3_ST_BORROW_RX = _compile_substrings(
+    'cash credit', 'cc limit', 'cc a/c', 'cc account', 'bank od', 'bank overdraft', 'od limit',
+    'overdraft', 'working capital loan', 'working capital facility',
+    'short term loan', 'short-term loan', 'short term borrowing', 'short-term borrowing',
+    'short term borrowings', 'short-term borrowings', 'packing credit', 'buyer credit', 'bill discounting',
+    'unsecured loan', 'loan from director', 'loan from directors', 'loan from partner',
+    'loan from partners', 'directors loan', 'partners loan', 'loan from promoter',
+    'inter-corporate deposit', 'icd'
+)
+_S3_LT_BORROW_RX = _compile_substrings(
+    'term loan', 'bank term loan', 'housing loan', 'vehicle loan', 'car loan', 'equipment loan',
+    'machinery loan', 'project loan', 'mortgage loan', 'debenture', 'debentures', 'bonds',
+    'long term loan', 'long term borrowing', 'borrowing', 'secured loan',
+    'external commercial borrowing', 'ecb',
+    'non-current lease liability', 'non current lease liability', 'lease liability - non current',
+    'lease liability (non-current)', 'long term lease liability', 'long-term lease liability'
+)
+
+_S4_SHARE_CAP_RX = _compile_substrings(
+    'share capital', 'equity capital', 'equity share', 'preference share', 'promoter capital',
+    'proprietor capital', "proprietor's capital", 'partner capital', "partner's capital",
+    'partners capital', 'owner capital', 'paid up capital', 'called up capital', 'capital a/c',
+    'capital account', 'founders capital', 'equity'
+)
+_S4_NOT_SHARE_CAP_RX = _compile_substrings(
+    'working capital', 'capital work', 'gain', 'reserve', 'redemption', 'subsidy',
+    'employed', 'expenditure', 'capitalized', 'capitalised', 'advance'
+)
+_S4_DIV_INC_RX = _compile_substrings('dividend income', 'dividend received')
+_S4_DIV_PAY_RX = _compile_substrings('dividend payable', 'unpaid dividend', 'unclaimed dividend')
+_S4_RESERVE_RX = _compile_substrings(
+    'reserve', 'surplus', 'retained earning', 'retained earnings', 'profit and loss', 'p&l',
+    'general reserve', 'securities premium', 'share premium', 'statutory reserve',
+    'special reserve', 'debenture redemption reserve', 'revaluation reserve',
+    'drawings', "proprietor's drawings", 'proprietor drawings', 'partner drawings',
+    'partners drawings', 'interim dividend', 'proposed dividend', 'dividend paid'
+)
+_S4_DIV_EXCL_WORDS = frozenset(('income', 'received', 'yield', 'payable', 'unpaid', 'unclaimed'))
+
+_S5A_INTANG_RX = _compile_substrings(
+    'software license', 'software asset', 'computer software', 'erp software',
+    'erp implementation', 'patent', 'patents', 'trademark', 'trademarks', 'brand',
+    'copyright', 'copyrights', 'goodwill', 'intellectual property', 'ip rights',
+    'domain name', 'website development cost', 'intangible asset', 'intangible'
+)
+_S5A_NOT_INTANG_RX = _compile_substrings('subscription', 'saas', 'amc', 'maintenance', 'monthly', 'annual fee')
+_S5B_INVEST_RX = _compile_substrings(
+    'investment', 'investments', 'investment in subsidiary', 'shares', 'equity shares',
+    'preference shares', 'mutual fund', 'mutual funds', 'bonds investment', 'government securities',
+    'g-sec', 'national savings certificate', 'nsc', 'fixed deposit (non-current)', 'long term fd'
+)
+_S5B_NOT_INVEST_WORDS = frozenset(('income', 'gain', 'interest', 'dividend'))
+_S5C_LT_LOANS_RX = _compile_substrings(
+    'security deposit', 'rental deposit', 'office deposit', 'electricity deposit', 'eb deposit',
+    'telephone deposit', 'water deposit', 'tender deposit', 'earnest money deposit', 'emd',
+    'lease deposit', 'vat deposit', 'sales tax deposit', 'capital advance', 'long-term loan',
+    'long term loan', 'long term loans & advances', 'long term advance'
+)
+_S5D_CLOUD_RX = _compile_substrings(
+    'aws', 'amazon web services', 'azure', 'microsoft azure', 'google cloud', 'gcp',
+    'digitalocean', 'linode', 'hetzner', 'cloud hosting', 'server hosting', 'web hosting',
+    'cloud servers', 'cloud infrastructure', 'mongodb', 'redis', 'datadog', 'sentry',
+    'new relic', 'pagerduty', 'cloudflare', 'fastly', 'twilio', 'sendgrid', 'mailchimp',
+    'openai', 'chatgpt', 'anthropic', 'claude api', 'gemini api', 'api subscription',
+    'github', 'gitlab', 'jira', 'atlassian', 'confluence', 'slack', 'zoom', 'microsoft teams',
+    'google workspace', 'g-suite', 'office 365', 'notion', 'figma', 'trello', 'asana',
+    'adobe creative cloud', 'razorpay', 'stripe', 'cashfree', 'payment gateway',
+    'domain renewal', 'ssl certificate', 'ssl certificates', 'domain registration'
+)
+_S5D_DOM_WORDS = frozenset(('domain', 'ssl', 'dns'))
+_S5D_DOM_EXCL_RX = _compile_substrings('asset', 'income', 'revenue')
+_S5D_REV_WORDS = frozenset(('income', 'revenue', 'receipts', 'billing', 'sales'))
+_S5D_CAP_RX = _compile_substrings('asset', 'capitalized', 'capitalised', 'gross block')
+
+_S5E_VEH_WORDS = frozenset(('car', 'cars', 'vehicle', 'vehicles', 'bike', 'truck', 'van'))
+_S5E_VEH_RX = _compile_substrings('motor car', 'delivery van', 'two wheeler')
+_S5E_PPE_EXACT = frozenset(('asset', 'fixed asset', 'gross block'))
+_S5E_PPE_RX = _compile_substrings(
+    'plant', 'machinery', 'computer', 'computers', 'laptop', 'laptops', 'desktop', 'macbook',
+    'networking equipment', 'router', 'switch', 'firewall', 'ups', 'printer', 'scanner',
+    'office equipment', 'furniture', 'fixture', 'furnitures & fixtures', 'interior decoration',
+    'air conditioner', 'ac plant', 'cctv', 'building', 'office building', 'factory building',
+    'land', 'freehold land', 'leasehold land', 'gross block', 'fixed asset',
+    'capital work in progress', 'cwip', 'right of use asset', 'right-of-use asset', 'rou asset'
+)
+_S5E_CLOUD_HOST_RX = _compile_substrings('cloud', 'azure', 'aws', 'gcp', 'hosting')
+_S5E_HW_EXCL_RX = _compile_substrings('purchase', 'trading', 'sale', 'sales')
+
+_S6_INV_RX = _compile_substrings(
+    'inventory', 'inventories', 'stock', 'stock in hand', 'closing stock', 'opening stock',
+    'raw material', 'raw materials', 'work in progress', 'wip', 'semi-finished goods', 'finished goods',
+    'stock in trade', 'traded goods', 'stores & spares', 'packing material', 'packing materials', 'consumables'
+)
+_S6_INV_EXCL_WORDS = frozenset(('purchase', 'purchases', 'consumed', 'consumption', 'sale', 'sales', 'expense', 'expenses', 'cost', 'costs', 'charge', 'charges'))
+_S6_REC_RX = _compile_substrings(
+    'sundry debtor', 'sundry debtors', 'trade debtor', 'trade debtors', 'debtor',
+    'customer', 'client', 'bills receivable', 'trade receivable', 'trade receivables',
+    'accounts receivable', 'customer receivable', 'clients receivable', 'unbilled revenue', 'contract asset'
+)
+_S6_REC_EXCL_RX = _compile_substrings('advance from', 'unearned', 'deferred', 'payable')
+_S6_CASH_RX = _compile_substrings('cash in hand', 'petty cash', 'imprest cash', 'cash balance', 'cash account', 'cash a/c')
+_S6_CASH_EXCL_RX = _compile_substrings('discount', 'ledger', 'flow', 'credit')
+_S6_BANK_RX = _compile_substrings(
+    'bank account', 'bank balance', 'bank a/c', 'current account', 'savings account',
+    'sweep deposit', 'flexi deposit', 'short term fd', 'fixed deposit with bank',
+    'state bank', 'punjab national bank', 'bank of baroda', 'union bank', 'federal bank', 'standard chartered', 'bandhan bank'
+)
+_S6_BANK_WORDS = frozenset((
+    'bank', 'hdfc', 'icici', 'sbi', 'axis', 'kotak', 'pnb', 'canara', 'bob', 'indusind',
+    'idbi', 'citibank', 'hsbc', 'dbs', 'rbl'
+))
+_S6_BANK_BORR_WORDS = frozenset(('interest', 'charges', 'fee', 'loan', 'od', 'overdraft', 'cc'))
+_S6_BANK_BORR_RX = _compile_substrings('bank charges', 'bank fee', 'term loan', 'cash credit', 'bank od', 'od limit', 'cc limit', 'cc a/c', 'cc account')
+
+_S7_REV_RX = _compile_substrings(
+    'revenue from operations', 'revenue from operation', 'operating revenue', 'operational revenue', 'operating income',
+    'software development', 'software export', 'export of services', 'export software',
+    'saas revenue', 'subscription revenue', 'api revenue', 'api usage', 'platform fee',
+    'cloud consulting', 'consulting income', 'consultancy income', 'implementation revenue',
+    'it services', 'it enabled services', 'ites revenue', 'tech support revenue',
+    'annual maintenance contract', 'amc revenue', 'license fee received', 'web development', 'app development',
+    'sales', 'turnover', 'gross sales', 'domestic sales', 'export sales', 'trading sales',
+    'manufacturing sales', 'service income', 'professional fee received', 'job work income',
+    'job work receipts', 'gross receipts', 'contract receipts', 'brokerage received', 'commission income'
+)
+_S7_EXP_WORDS = frozenset(('purchase', 'expense', 'expenses', 'cost', 'payable', 'paid'))
+_S7_REV_WORD_EXCL = frozenset(('purchase', 'expense', 'expenses', 'cost', 'payable', 'paid', 'unearned', 'deferred', 'advance'))
+_S7_CONSULT_INC_WORDS = frozenset(('revenue', 'income', 'fee', 'receipts', 'billing'))
+_S7_OTHER_INC_RX = _compile_substrings(
+    'interest income', 'interest received', 'interest on fd', 'interest on fixed deposit',
+    'interest on savings', 'interest on income tax refund', 'dividend', 'dividend income',
+    'discount received', 'cash discount received', 'scrap sales', 'sale of scrap',
+    'profit on sale', 'profit on sale of asset', 'profit on sale of investments', 'forex gain',
+    'exchange fluctuation gain', 'foreign exchange gain', 'round off', 'rounding off',
+    'miscellaneous income', 'bad debt recovered', 'other income'
+)
+
+_S8_EXT_CONS_RX = _compile_substrings('freelance', 'subcontractor', 'consultant fee', 'consultancy fee', 'audit fee', 'director fee', 'professional fee')
+_S8_EMP_RX = _compile_substrings(
+    'basic salary', 'house rent allowance', 'dearness allowance', 'da allowance',
+    'special allowance', 'medical allowance', 'conveyance allowance', 'leave travel allowance',
+    'uniform allowance', 'shift allowance', 'night shift allowance', 'overtime',
+    'overtime allowance', 'on-call allowance', 'variable pay', 'incentive', 'incentives',
+    'performance bonus', 'leave encashment', 'notice pay buyout', 'intern stipend', 'stipend',
+    'work from home', 'broadband reimbursement', 'internet reimbursement',
+    'mobile reimbursement', 'fuel reimbursement', 'food coupons', 'sodexo', 'zeta',
+    'meal allowance', 'staff welfare', 'employee welfare', 'pantry', 'office snacks',
+    'tea & coffee', 'tea expenses', 'team lunch', 'team outing', 'employee engagement',
+    'festival celebration', 'gift to staff', 'swag kit', 'training & certifications',
+    'group health insurance', 'group term insurance', 'group term life', 'group mediclaim',
+    'mediclaim premium', 'staff insurance', 'employee insurance', 'pf contribution',
+    'employer pf', 'epf contribution', 'eps contribution', 'edli contribution',
+    'pf admin charges', 'esi contribution', 'employer esi', 'esic contribution',
+    'labour welfare fund', 'lwf contribution', 'gratuity expense', 'gratuity provision expense',
+    'gratuity paid', 'staff training', 'employee cost', 'employee costs', 'staff cost', 'staff costs',
+    'employee benefit', 'employee benefits', 'employee expense', 'employee expenses', 'staff expense', 'staff expenses',
+    'manpower cost', 'manpower expenses', 'personnel expenses', 'personnel cost', 'payroll'
+)
+_S8_GRAT_EXP_RX = _compile_substrings('expense', 'charge', 'cost', 'paid', 'provision')
+
+_S9_OTHER_EXP_RX = _compile_substrings(
+    'sub-contractor', 'subcontractor', 'freelance', 'tech consultancy', 'ui/ux',
+    'qa charges', 'testing charges', 'devops consulting', 'penetration testing',
+    'security audit', 'vulnerability assessment', 'soc 2 audit', 'iso certification',
+    'audit fee', 'tax audit', 'statutory audit', 'internal audit', 'legal fee',
+    'legal & professional', 'legal expenses', 'advocate fee', 'professional charges',
+    'professional fees', 'consultancy charges', 'roc filing fee', 'secretarial fees',
+    'office rent', 'shop rent', 'godown rent', 'warehouse rent', 'electricity',
+    'power charges', 'power & utilities', 'power and utilities', 'utilities', 'power',
+    'water', 'water can', 'printing', 'stationery', 'postage',
+    'courier', 'telephone', 'mobile', 'internet', 'communication', 'travelling',
+    'travel', 'business travel', 'hotel accommodation', 'flight tickets', 'cab charges',
+    'conveyance', 'fuel', 'petrol', 'diesel', 'vehicle maintenance', 'vehicle repair',
+    'office maintenance', 'repair', 'repairs & maintenance', 'renovation', 'cleaning & sanitation',
+    'security service', 'security guard', 'sweeping charges', 'xerox & photocopy',
+    'pooja expenses', 'temple expenses',
+    'advertisement', 'marketing', 'digital marketing', 'google ads', 'facebook ads',
+    'seo services', 'promotional expenses', 'publicity', 'business promotion',
+    'exhibition expenses', 'commission paid', 'brokerage', 'discount allowed',
+    'trade discount', 'bad debts', 'sundry balances written off', 'property tax',
+    'trade license fee', 'gst late fee', 'gst interest', 'insurance', 'office expenses',
+    'general expenses', 'miscellaneous expenses', 'freight outward', 'carriage outward',
+    'cartage outward', 'delivery charges', 'csr expenditure', 'csr expense', 'corporate social responsibility'
+)
+_S9_GEN_EXP_WORDS = frozenset(('expense', 'expenses', 'charges', 'fee', 'fees', 'cost', 'costs', 'loss', 'maintenance', 'rent'))
+_S9_GEN_INC_WORDS = frozenset(('income', 'receipt', 'receipts', 'gain', 'discount received'))
+_S9_GEN_PAY_WORDS = frozenset(('payable', 'due', 'liability', 'liabilities'))
+_S9_GEN_REC_WORDS = frozenset(('receivable', 'advance', 'deposit', 'refund', 'prepaid', 'assets'))
+
+_EXACT_SCHEDULE_III_MAP = {
+    'other current assets': ScheduleIIIGroup.OTHER_CURRENT_ASSETS,
+    'other current liabilities': ScheduleIIIGroup.OTHER_CURRENT_LIABILITIES,
+    'short-term borrowings': ScheduleIIIGroup.SHORT_TERM_BORROWINGS,
+    'short term borrowings': ScheduleIIIGroup.SHORT_TERM_BORROWINGS,
+    'long-term borrowings': ScheduleIIIGroup.LONG_TERM_BORROWINGS,
+    'long term borrowings': ScheduleIIIGroup.LONG_TERM_BORROWINGS,
+    'short-term provisions': ScheduleIIIGroup.SHORT_TERM_PROVISIONS,
+    'long-term provisions': ScheduleIIIGroup.LONG_TERM_PROVISIONS,
+    'short-term loans and advances': ScheduleIIIGroup.SHORT_TERM_LOANS,
+    'long-term loans and advances': ScheduleIIIGroup.LONG_TERM_LOANS_ADV,
+    'deferred tax assets': ScheduleIIIGroup.DEFERRED_TAX_ASSET,
+    'deferred tax asset': ScheduleIIIGroup.DEFERRED_TAX_ASSET,
+    'deferred tax liabilities': ScheduleIIIGroup.DEFERRED_TAX_LIABILITY,
+    'deferred tax liability': ScheduleIIIGroup.DEFERRED_TAX_LIABILITY,
+    'non-current investments': ScheduleIIIGroup.NON_CURRENT_INVESTMENTS,
+    'intangible assets': ScheduleIIIGroup.INTANGIBLE,
+    'reserves and surplus': ScheduleIIIGroup.RESERVES_SURPLUS,
+    **INDUSTRY_COA_TRAINING_DATASET,
+}
+
+_GROUP_TO_ACCOUNT_TYPE = {
+    ScheduleIIIGroup.PPE: AccountType.ASSET,
+    ScheduleIIIGroup.INTANGIBLE: AccountType.ASSET,
+    ScheduleIIIGroup.NON_CURRENT_INVESTMENTS: AccountType.ASSET,
+    ScheduleIIIGroup.DEFERRED_TAX_ASSET: AccountType.ASSET,
+    ScheduleIIIGroup.TRADE_RECEIVABLES: AccountType.ASSET,
+    ScheduleIIIGroup.CASH_EQUIVALENTS: AccountType.ASSET,
+    ScheduleIIIGroup.INVENTORIES: AccountType.ASSET,
+    ScheduleIIIGroup.SHORT_TERM_LOANS: AccountType.ASSET,
+    ScheduleIIIGroup.LONG_TERM_LOANS_ADV: AccountType.ASSET,
+    ScheduleIIIGroup.OTHER_CURRENT_ASSETS: AccountType.ASSET,
+    ScheduleIIIGroup.SHARE_CAPITAL: AccountType.EQUITY,
+    ScheduleIIIGroup.RESERVES_SURPLUS: AccountType.EQUITY,
+    ScheduleIIIGroup.LONG_TERM_BORROWINGS: AccountType.LIABILITY,
+    ScheduleIIIGroup.TRADE_PAYABLES: AccountType.LIABILITY,
+    ScheduleIIIGroup.DEFERRED_TAX_LIABILITY: AccountType.LIABILITY,
+    ScheduleIIIGroup.LONG_TERM_PROVISIONS: AccountType.LIABILITY,
+    ScheduleIIIGroup.OTHER_CURRENT_LIABILITIES: AccountType.LIABILITY,
+    ScheduleIIIGroup.SHORT_TERM_PROVISIONS: AccountType.LIABILITY,
+    ScheduleIIIGroup.SHORT_TERM_BORROWINGS: AccountType.LIABILITY,
+    ScheduleIIIGroup.REVENUE_OPERATIONS: AccountType.REVENUE,
+    ScheduleIIIGroup.OTHER_INCOME: AccountType.REVENUE,
+}
 
 BENFORD_EXPECTED = {
     1: 0.301,
@@ -19,7 +343,7 @@ BENFORD_EXPECTED = {
     9: 0.046
 }
 
-@lru_cache(maxsize=65536)
+@lru_cache(maxsize=131072)
 def classify_schedule_iii(account_name: str) -> str:
     """
     Deterministically maps Indian ledger account names to Schedule III Division I & II groupings.
@@ -31,460 +355,195 @@ def classify_schedule_iii(account_name: str) -> str:
     name = str(account_name).lower().strip()
     if name.startswith('head ') or name.startswith('account item ') or name.startswith('test account '):
         return ScheduleIIIGroup.OTHER_EXPENSES
+    exact_grp = _EXACT_SCHEDULE_III_MAP.get(name)
+    if exact_grp is not None:
+        return exact_grp
+    if 'deferred tax asset' in name or name in ('dta', 'dta (net)'):
+        return ScheduleIIIGroup.DEFERRED_TAX_ASSET
+    if 'deferred tax liabilit' in name or name in ('dtl', 'dtl (net)'):
+        return ScheduleIIIGroup.DEFERRED_TAX_LIABILITY
 
-    words = set(name.replace('-', ' ').replace('/', ' ').replace('&', ' ').replace('(', ' ').replace(')', ' ').replace('.', ' ').split())
-
-    has_payable_term = any(w in words for w in ['payable', 'due', 'accrued', 'outstanding', 'liability']) or any(
-        k in name for k in ['payable', 'due', 'accrued', 'outstanding', 'liability', 'deduction']
-    )
-    has_advance_term = any(w in words for w in ['advance', 'prepaid', 'deposit', 'receivable']) or any(
-        k in name for k in ['advance', 'prepaid', 'deposit', 'receivable']
-    )
-
-    # -------------------------------------------------------------------------
     # STEP 0: DEPRECIATION AND AMORTIZATION (P&L EXPENSE)
-    # Must precede PPE and Intangibles so "Depreciation on Laptops/Machinery"
-    # or "Amortization of Software" is classified as DEPRECIATION_AMORT, not PPE.
-    # -------------------------------------------------------------------------
-    if any(k in name for k in ['accumulated depreciation', 'provision for depreciation', 'contra asset']):
-        return ScheduleIIIGroup.PPE  # Contra asset under PPE
-    if any(k in name for k in [
-        'depreciation', 'amortization', 'amortisation', 'depreciation & amortization'
-    ]):
+    if _S0_CONTRA_DEPR_RX.search(name) is not None:
+        return ScheduleIIIGroup.PPE
+    if _S0_DEPR_RX.search(name) is not None:
         return ScheduleIIIGroup.DEPRECIATION_AMORT
+    if _S0_TAX_EXP_RX.search(name) is not None:
+        return ScheduleIIIGroup.TAX_EXPENSE
 
-    # -------------------------------------------------------------------------
+    words = set(name.translate(_NAME_PUNCT_TRANS).split())
+    has_payable_term = _PAYABLE_TERM_RX.search(name) is not None
+    has_advance_term = _ADVANCE_TERM_RX.search(name) is not None
+
     # STEP 0B: FINANCE COSTS & INTEREST EXPENSES (P&L EXPENSE)
-    # Must precede Borrowings and Bank Accounts so "Interest on Term Loan",
-    # "Interest on CC", and "Bank Charges" are classified as FINANCE_COSTS.
-    # -------------------------------------------------------------------------
-    if any(k in name for k in [
-        'interest on loan', 'interest on bank loan', 'interest on term loan', 'interest on borrowing',
-        'interest on od', 'interest on cc', 'interest on cash credit', 'interest paid', 'interest expense',
-        'bank charges', 'bank fee', 'finance charge', 'finance charges', 'finance costs', 'bank commission',
-        'loan processing charges', 'loan processing fee', 'cheque return charges', 'cheque bounce charges',
-        'lc charges', 'bank guarantee charges', 'bill discounting charges', 'interest on msme', 'msme interest'
-    ]) or (
-        'interest' in words and any(b in words for b in ['loan', 'cc', 'od', 'borrowing', 'term', 'debenture', 'msme']) and not any(inc in words for inc in ['income', 'received', 'accrued', 'receivable'])
-    ) or (
-        'processing fee' in name and any(b in name for b in ['bank', 'loan', 'credit', 'finance'])
+    if (
+        _S0B_FIN_COST_RX.search(name) is not None
+        or ('interest' in words and not words.isdisjoint(_S0B_INT_BORROW_WORDS) and words.isdisjoint(_S0B_INT_INC_WORDS))
+        or ('processing fee' in name and _S0B_PROC_BANK_RX.search(name) is not None)
     ):
         return ScheduleIIIGroup.FINANCE_COSTS
 
-    # -------------------------------------------------------------------------
     # STEP 0C: DIRECT MANUFACTURING / PURCHASES / INWARD FREIGHT & CARTAGE
-    # Must precede Cloud Services, General Expenses and Trading Goods
-    # -------------------------------------------------------------------------
-    if any(k in name for k in [
-        'cost of materials', 'cost of material', 'cost of goods sold', 'cogs',
-        'raw material purchase', 'raw materials purchase', 'raw material consumed',
-        'trading purchase', 'purchase of stock-in-trade', 'purchases - trading',
-        'freight inward', 'carriage inward', 'cartage inward', 'transport inward',
-        'customs duty', 'import duty', 'clearing & forwarding inward', 'octroi inward',
-        'loading and unloading', 'hamali', 'coolie & cartage', 'direct expenses',
-        'manufacturing expenses', 'factory wages', 'factory rent', 'factory power', 'power & fuel',
-        'job work charges paid', 'processing charges'
-    ]) or (
-        'purchases' in words and not any(x in words for x in ['asset', 'fixed', 'equipment'])
-    ) or (
-        'purchase' in words and any(g in words for g in ['goods', 'trading', 'material', 'materials', 'stock'])
-    ) or (
-        'cartage' in words and not any(out in name for out in ['outward', 'delivery', 'sales'])
+    if (
+        _S0C_COGS_RX.search(name) is not None
+        or ('purchases' in words and words.isdisjoint(_S0C_NOT_ASSET_WORDS))
+        or ('purchase' in words and not words.isdisjoint(_S0C_GOODS_WORDS))
+        or ('cartage' in words and _S0C_OUTWARD_RX.search(name) is None)
     ):
         return ScheduleIIIGroup.COST_OF_MATERIALS
 
-    # -------------------------------------------------------------------------
+    # Ind AS 116 Non-Current Lease Liability (must precede generic payable/rent substring checks)
+    if 'lease liability' in name and any(k in name for k in ('non-current', 'non current', 'long term', 'long-term')):
+        return ScheduleIIIGroup.LONG_TERM_BORROWINGS
+
     # STEP 1: SPECIFIC STATUTORY & OPERATING LIABILITIES (PAYABLES & PROVISIONS)
-    # Must precede general expense names so "Salary Payable" is not classified as "Salary"
-    # -------------------------------------------------------------------------
+    if _S1A_LT_PROV_RX.search(name) is not None and not has_advance_term and words.isdisjoint(_S1_EXP_WORDS):
+        return ScheduleIIIGroup.LONG_TERM_PROVISIONS
 
-    # 1A. Long-Term Provisions (e.g., Gratuity liability)
-    if any(k in name for k in ['long term gratuity', 'long-term gratuity', 'provision for gratuity', 'gratuity provision (long term)']) and not has_advance_term:
-        if not any(exp in words for exp in ['expense', 'charge', 'cost', 'paid']):
-            return ScheduleIIIGroup.LONG_TERM_PROVISIONS
-
-    # 1B. Short-Term Provisions
-    if any(k in name for k in [
-        'provision for tax', 'tax provision', 'provision for income tax', 'current tax provision',
-        'provision for bonus', 'provision for leave encashment', 'provision for expenses',
-        'provision for warranties'
-    ]) and not has_advance_term and not any(exp in words for exp in ['expense', 'cost', 'charge']):
+    if _S1B_ST_PROV_RX.search(name) is not None and not has_advance_term and words.isdisjoint(_S1_EXP_WORDS_B):
         return ScheduleIIIGroup.SHORT_TERM_PROVISIONS
 
-    # 1C. Trade Payables (Creditors, Vendors, Suppliers, MSME)
-    if any(k in name for k in [
-        'sundry creditor', 'sundry creditors', 'trade creditor', 'trade creditors',
-        'trade payable', 'trade payables', 'accounts payable', 'vendor payable',
-        'suppliers payable', 'creditor for goods', 'creditor for supplies', 'creditor for purchase',
-        'msme creditor', 'msme payable', 'micro enterprise', 'small enterprise', 'bills payable', 'acceptances',
-        'supplier', 'suppliers', 'vendor', 'vendors', 'creditor', 'creditors'
-    ]) and not any(adv in name for adv in ['advance to', 'advance against', 'prepaid']):
+    if _S1C_TRADE_PAY_RX.search(name) is not None and _S1C_ADV_VENDOR_RX.search(name) is None:
         return ScheduleIIIGroup.TRADE_PAYABLES
 
-    # 1D. Other Current Liabilities (Statutory Dues & Operating Payables)
-    is_pf = any(k in name for k in ['provident fund', 'pf', 'epf'])
-    is_esi = any(k in name for k in ['esi', 'esic'])
-    is_pt = any(k in name for k in ['professional tax', ' pt ']) or name.startswith('pt ') or name.endswith(' pt') or '(pt)' in name or 'pt payable' in name
-    is_lwf = any(k in name for k in ['labour welfare fund', ' lwf ']) or name.startswith('lwf ') or name.endswith(' lwf') or '(lwf)' in name or 'lwf payable' in name
-    is_tds = any(k in name for k in ['tds', 'tcs', 'withholding tax'])
-    is_gst_out = any(k in name for k in ['gst payable', 'output gst', 'output cgst', 'output sgst', 'output igst', 'output utgst', 'rcm payable', 'reverse charge payable'])
-
-    if is_gst_out:
+    if _S1D_GST_OUT_RX.search(name) is not None:
         return ScheduleIIIGroup.OTHER_CURRENT_LIABILITIES
 
     if has_payable_term:
-        if is_pf or is_esi or is_pt or is_lwf or is_tds:
-            return ScheduleIIIGroup.OTHER_CURRENT_LIABILITIES
-        if any(k in name for k in [
-            'salary', 'salaries', 'wages', 'bonus', 'incentive', 'stipend', 'gratuity',
-            'leave encashment', 'reimbursement', 'director remuneration', 'partner salary',
-            'audit fee', 'expenses', 'charges', 'rent', 'electricity', 'telephone',
-            'subcontractor', 'consulting fee'
-        ]):
-            return ScheduleIIIGroup.OTHER_CURRENT_LIABILITIES
-        if any(k in name for k in ['duties & taxes', 'duties and taxes', 'statutory', 'tax deduction']):
+        if (
+            _S1D_PF_RX.search(name) is not None
+            or _S1D_ESI_RX.search(name) is not None
+            or _S1D_PT_RX.search(name) is not None or name.startswith('pt ') or name.endswith(' pt') or '(pt)' in name or 'pt payable' in name
+            or _S1D_LWF_RX.search(name) is not None or name.startswith('lwf ') or name.endswith(' lwf') or '(lwf)' in name or 'lwf payable' in name
+            or _S1D_TDS_RX.search(name) is not None
+            or _S1D_PAYABLE_SUB_RX.search(name) is not None
+            or _S1D_STATUTORY_RX.search(name) is not None
+        ):
             return ScheduleIIIGroup.OTHER_CURRENT_LIABILITIES
 
-    if any(k in name for k in [
-        'advance from customer', 'customer advance', 'unearned revenue', 'deferred revenue',
-        'advance billing', 'income received in advance', 'retention money payable',
-        'security deposit received', 'security deposit payable'
-    ]):
+    if _S1D_ADV_CUST_RX.search(name) is not None:
         return ScheduleIIIGroup.OTHER_CURRENT_LIABILITIES
 
-    # -------------------------------------------------------------------------
     # STEP 2: ADVANCES, PREPAIDS & SHORT-TERM LOANS (ASSETS)
-    # Must precede general expenses and trade payables
-    # -------------------------------------------------------------------------
-    if any(k in name for k in [
-        'staff advance', 'advance to staff', 'employee advance', 'staff loan', 'festival advance',
-        'salary advance', 'travel advance', 'imprest advance', 'short term advance', 'short term loan given',
-        'loan to director', 'loan to employee'
-    ]):
+    if _S2_ST_LOANS_RX.search(name) is not None:
         return ScheduleIIIGroup.SHORT_TERM_LOANS
 
-    if any(k in name for k in [
-        'gst input', 'input gst', 'input cgst', 'input sgst', 'input igst', 'input utgst',
-        'input tax credit', 'itc', 'gst credit', 'electronic cash ledger', 'gst electronic cash ledger',
-        'electronic credit ledger', 'gst electronic credit ledger', 'cash ledger', 'credit ledger',
-        'tds receivable', 'tcs receivable', 'advance tax', 'advance income tax', 'income tax paid',
-        'advance tax paid', 'self assessment tax', 'income tax refund', 'mat credit',
-        'advance to vendor', 'advance to supplier', 'supplier advance', 'vendor advance',
-        'advance against purchase', 'accrued interest', 'interest accrued'
-    ]) or (
-        'advance' in words and 'tax' in words
-    ):
+    if _S2_OCA_RX.search(name) is not None or ('advance' in words and 'tax' in words):
         return ScheduleIIIGroup.OTHER_CURRENT_ASSETS
 
-    if any(k in name for k in ['prepaid expense', 'prepaid expenses', 'prepaid insurance', 'prepaid rent', 'prepaid software', 'prepaid amc']) or (
-        'prepaid' in words and not has_payable_term
-    ):
+    if _S2_PREPAID_RX.search(name) is not None or ('prepaid' in words and not has_payable_term):
         return ScheduleIIIGroup.OTHER_CURRENT_ASSETS
 
-    # -------------------------------------------------------------------------
     # STEP 3: BORROWINGS (SHORT-TERM VS LONG-TERM)
-    # Must precede cash & bank to avoid "Bank OD" or "CC Limit" being treated as bank balance
-    # -------------------------------------------------------------------------
-    if any(k in name for k in [
-        'cash credit', 'cc limit', 'cc a/c', 'cc account', 'bank od', 'bank overdraft', 'od limit',
-        'overdraft', 'working capital loan', 'working capital facility', 'short term loan',
-        'short term borrowing', 'packing credit', 'buyer credit', 'bill discounting',
-        'unsecured loan', 'loan from director', 'loan from directors', 'loan from partner',
-        'loan from partners', 'directors loan', 'partners loan', 'loan from promoter',
-        'inter-corporate deposit', 'icd'
-    ]):
+    if _S3_ST_BORROW_RX.search(name) is not None:
         return ScheduleIIIGroup.SHORT_TERM_BORROWINGS
 
-    if any(k in name for k in [
-        'term loan', 'bank term loan', 'housing loan', 'vehicle loan', 'car loan', 'equipment loan',
-        'machinery loan', 'project loan', 'mortgage loan', 'debenture', 'debentures', 'bonds',
-        'long term loan', 'long term borrowing', 'borrowing', 'secured loan',
-        'external commercial borrowing', 'ecb'
-    ]):
+    if _S3_LT_BORROW_RX.search(name) is not None:
         return ScheduleIIIGroup.LONG_TERM_BORROWINGS
 
-    # -------------------------------------------------------------------------
     # STEP 4: EQUITY & RESERVES
-    # -------------------------------------------------------------------------
     if 'capital reserve' in name or 'capital redemption reserve' in name:
         return ScheduleIIIGroup.RESERVES_SURPLUS
 
-    if any(k in name for k in [
-        'share capital', 'equity capital', 'equity share', 'preference share', 'promoter capital',
-        'proprietor capital', "proprietor's capital", 'partner capital', "partner's capital",
-        'partners capital', 'owner capital', 'paid up capital', 'called up capital', 'capital a/c',
-        'capital account', 'founders capital', 'equity'
-    ]):
+    if _S4_SHARE_CAP_RX.search(name) is not None:
         return ScheduleIIIGroup.SHARE_CAPITAL
 
-    if 'capital' in words and not any(x in name for x in [
-        'working capital', 'capital work', 'gain', 'reserve', 'redemption', 'subsidy',
-        'employed', 'expenditure', 'capitalized', 'capitalised', 'advance'
-    ]):
+    if 'capital' in words and _S4_NOT_SHARE_CAP_RX.search(name) is None:
         return ScheduleIIIGroup.SHARE_CAPITAL
 
-    if any(k in name for k in ['dividend income', 'dividend received']):
+    if _S4_DIV_INC_RX.search(name) is not None:
         return ScheduleIIIGroup.OTHER_INCOME
 
-    if any(k in name for k in ['dividend payable', 'unpaid dividend', 'unclaimed dividend']):
+    if _S4_DIV_PAY_RX.search(name) is not None:
         return ScheduleIIIGroup.OTHER_CURRENT_LIABILITIES
 
-    if any(k in name for k in [
-        'reserve', 'surplus', 'retained earning', 'retained earnings', 'profit and loss', 'p&l',
-        'general reserve', 'securities premium', 'share premium', 'statutory reserve',
-        'special reserve', 'debenture redemption reserve', 'revaluation reserve',
-        'drawings', "proprietor's drawings", 'proprietor drawings', 'partner drawings',
-        'partners drawings', 'interim dividend', 'proposed dividend', 'dividend paid'
-    ]) or (
-        'dividend' in words and not any(inc in words for inc in ['income', 'received', 'yield', 'payable', 'unpaid', 'unclaimed'])
-    ):
+    if _S4_RESERVE_RX.search(name) is not None or ('dividend' in words and words.isdisjoint(_S4_DIV_EXCL_WORDS)):
         return ScheduleIIIGroup.RESERVES_SURPLUS
 
-    # -------------------------------------------------------------------------
     # STEP 5: NON-CURRENT ASSETS (INTANGIBLES, INVESTMENTS, DEPOSITS, PPE)
-    # -------------------------------------------------------------------------
-    # 5A. Intangibles (Software, Licenses, Patents, IP, Goodwill)
-    if any(k in name for k in [
-        'software license', 'software asset', 'computer software', 'erp software',
-        'erp implementation', 'patent', 'patents', 'trademark', 'trademarks', 'brand',
-        'copyright', 'copyrights', 'goodwill', 'intellectual property', 'ip rights',
-        'domain name', 'website development cost', 'intangible asset', 'intangible'
-    ]) and not any(sub in name for sub in ['subscription', 'saas', 'amc', 'maintenance', 'monthly', 'annual fee']):
+    if _S5A_INTANG_RX.search(name) is not None and _S5A_NOT_INTANG_RX.search(name) is None:
         return ScheduleIIIGroup.INTANGIBLE
 
-    # 5B. Non-Current Investments
-    if any(k in name for k in [
-        'investment', 'investments', 'investment in subsidiary', 'shares', 'equity shares',
-        'preference shares', 'mutual fund', 'mutual funds', 'bonds investment', 'government securities',
-        'g-sec', 'national savings certificate', 'nsc', 'fixed deposit (non-current)', 'long term fd'
-    ]) and not any(inc in words for inc in ['income', 'gain', 'interest', 'dividend']):
+    if _S5B_INVEST_RX.search(name) is not None and words.isdisjoint(_S5B_NOT_INVEST_WORDS):
         return ScheduleIIIGroup.NON_CURRENT_INVESTMENTS
 
-    # 5C. Long-Term Loans & Deposits
-    if any(k in name for k in [
-        'security deposit', 'rental deposit', 'office deposit', 'electricity deposit', 'eb deposit',
-        'telephone deposit', 'water deposit', 'tender deposit', 'earnest money deposit', 'emd',
-        'lease deposit', 'vat deposit', 'sales tax deposit', 'capital advance', 'long-term loan',
-        'long term loan', 'long term loans & advances', 'long term advance'
-    ]):
+    if _S5C_LT_LOANS_RX.search(name) is not None:
         return ScheduleIIIGroup.LONG_TERM_LOANS_ADV
 
-    # 5D. Cloud Services & SaaS Tools (MUST precede physical PPE hardware checks!)
-    # Cloud hosting/servers (AWS, Azure, GCP, domain, SSL) are OPEX, NOT physical PPE servers
-    is_cloud_tool = any(k in name for k in [
-        'aws', 'amazon web services', 'azure', 'microsoft azure', 'google cloud', 'gcp',
-        'digitalocean', 'linode', 'hetzner', 'cloud hosting', 'server hosting', 'web hosting',
-        'cloud servers', 'cloud infrastructure', 'mongodb', 'redis', 'datadog', 'sentry',
-        'new relic', 'pagerduty', 'cloudflare', 'fastly', 'twilio', 'sendgrid', 'mailchimp',
-        'openai', 'chatgpt', 'anthropic', 'claude api', 'gemini api', 'api subscription',
-        'github', 'gitlab', 'jira', 'atlassian', 'confluence', 'slack', 'zoom', 'microsoft teams',
-        'google workspace', 'g-suite', 'office 365', 'notion', 'figma', 'trello', 'asana',
-        'adobe creative cloud', 'razorpay', 'stripe', 'cashfree', 'payment gateway',
-        'domain renewal', 'ssl certificate', 'ssl certificates', 'domain registration'
-    ]) or (
-        ('domain' in words or 'ssl' in words or 'dns' in words) and not any(x in name for x in ['asset', 'income', 'revenue'])
+    is_cloud_tool = _S5D_CLOUD_RX.search(name) is not None or (
+        not words.isdisjoint(_S5D_DOM_WORDS) and _S5D_DOM_EXCL_RX.search(name) is None
     )
-    is_income_or_rev = any(inc in words for inc in ['income', 'revenue', 'receipts', 'billing', 'sales'])
-    if is_cloud_tool and not is_income_or_rev and not any(cap in name for cap in ['asset', 'capitalized', 'capitalised', 'gross block']):
+    if is_cloud_tool and words.isdisjoint(_S5D_REV_WORDS) and _S5D_CAP_RX.search(name) is None:
         return ScheduleIIIGroup.OTHER_EXPENSES
 
-    # 5E. Property, Plant and Equipment (Physical Hardware, Land, Buildings, Vehicles)
-    # Protect against 'car' in 'cartage' and 'monitor' in 'monitoring'
-    is_vehicle = any(v in words for v in ['car', 'cars', 'vehicle', 'vehicles', 'bike', 'truck', 'van']) or any(
-        k in name for k in ['motor car', 'delivery van', 'two wheeler']
-    )
+    is_vehicle = (not words.isdisjoint(_S5E_VEH_WORDS)) or _S5E_VEH_RX.search(name) is not None
     is_monitor = ('monitor' in words or 'monitors' in words) and 'monitoring' not in name
-    if name in ['asset', 'fixed asset', 'gross block'] or any(k in name for k in [
-        'plant', 'machinery', 'computer', 'computers', 'laptop', 'laptops', 'desktop', 'macbook',
-        'networking equipment', 'router', 'switch', 'firewall', 'ups', 'printer', 'scanner',
-        'office equipment', 'furniture', 'fixture', 'furnitures & fixtures', 'interior decoration',
-        'air conditioner', 'ac plant', 'cctv', 'building', 'office building', 'factory building',
-        'land', 'freehold land', 'leasehold land', 'gross block', 'fixed asset',
-        'capital work in progress', 'cwip'
-    ]) or (
-        'server' in words and not any(cl in name for cl in ['cloud', 'azure', 'aws', 'gcp', 'hosting'])
-    ) or (
-        'servers' in words and not any(cl in name for cl in ['cloud', 'azure', 'aws', 'gcp', 'hosting'])
-    ) or is_vehicle or is_monitor or (
-        'hardware' in words and not any(x in name for x in ['purchase', 'trading', 'sale', 'sales'])
+    if (
+        name in _S5E_PPE_EXACT
+        or _S5E_PPE_RX.search(name) is not None
+        or (('server' in words or 'servers' in words) and _S5E_CLOUD_HOST_RX.search(name) is None)
+        or is_vehicle
+        or is_monitor
+        or ('hardware' in words and _S5E_HW_EXCL_RX.search(name) is None)
     ):
         return ScheduleIIIGroup.PPE
 
-    # -------------------------------------------------------------------------
     # STEP 6: CURRENT ASSETS (INVENTORIES, TRADE RECEIVABLES, CASH & BANK)
-    # -------------------------------------------------------------------------
-    if any(k in name for k in [
-        'inventory', 'inventories', 'stock', 'stock in hand', 'closing stock', 'opening stock',
-        'raw material', 'raw materials', 'work in progress', 'wip', 'semi-finished goods', 'finished goods',
-        'stock in trade', 'traded goods', 'stores & spares', 'packing material', 'packing materials', 'consumables'
-    ]) and not any(exp in words for exp in ['purchase', 'purchases', 'consumed', 'consumption', 'sale', 'sales']):
+    if _S6_INV_RX.search(name) is not None and words.isdisjoint(_S6_INV_EXCL_WORDS):
         return ScheduleIIIGroup.INVENTORIES
 
-    if any(k in name for k in [
-        'sundry debtor', 'sundry debtors', 'trade debtor', 'trade debtors', 'debtor',
-        'customer', 'client', 'bills receivable', 'trade receivable', 'trade receivables',
-        'accounts receivable', 'customer receivable', 'clients receivable', 'unbilled revenue', 'contract asset'
-    ]) and not any(liab in name for liab in ['advance from', 'unearned', 'deferred', 'payable']):
+    if _S6_REC_RX.search(name) is not None and _S6_REC_EXCL_RX.search(name) is None:
         return ScheduleIIIGroup.TRADE_RECEIVABLES
 
-    # Cash and Cash Equivalents (protect against 'encashment' matching 'cash')
-    is_cash = any(k in name for k in ['cash in hand', 'petty cash', 'imprest cash', 'cash balance', 'cash account', 'cash a/c']) or (
-        'cash' in words and 'encashment' not in name and not any(x in name for x in ['discount', 'ledger', 'flow', 'credit'])
+    is_cash = _S6_CASH_RX.search(name) is not None or (
+        'cash' in words and 'encashment' not in name and _S6_CASH_EXCL_RX.search(name) is None
     )
-    is_bank = any(k in name for k in [
-        'bank account', 'bank balance', 'bank a/c', 'current account', 'savings account',
-        'sweep deposit', 'flexi deposit', 'short term fd', 'fixed deposit with bank'
-    ]) or any(b in words for b in [
-        'bank', 'hdfc', 'icici', 'sbi', 'axis', 'kotak', 'pnb', 'canara', 'bob', 'indusind',
-        'idbi', 'citibank', 'hsbc', 'dbs', 'rbl'
-    ]) or any(k in name for k in ['state bank', 'punjab national bank', 'bank of baroda', 'union bank', 'federal bank', 'standard chartered', 'bandhan bank'])
+    if is_cash or _S6_BANK_RX.search(name) is not None or (not words.isdisjoint(_S6_BANK_WORDS)):
+        if words.isdisjoint(_S6_BANK_BORR_WORDS) and _S6_BANK_BORR_RX.search(name) is None:
+            return ScheduleIIIGroup.CASH_EQUIVALENTS
 
-    has_bank_borrowing_or_exp = any(w in words for w in ['interest', 'charges', 'fee', 'loan', 'od', 'overdraft', 'cc']) or any(
-        k in name for k in ['bank charges', 'bank fee', 'term loan', 'cash credit', 'bank od', 'od limit', 'cc limit', 'cc a/c', 'cc account']
-    )
-
-    if (is_cash or is_bank) and not has_bank_borrowing_or_exp:
-        return ScheduleIIIGroup.CASH_EQUIVALENTS
-
-    # -------------------------------------------------------------------------
     # STEP 7: REVENUE FROM OPERATIONS & OTHER INCOME
-    # -------------------------------------------------------------------------
-    if any(k in name for k in [
-        # Statutory & Operating Revenue
-        'revenue from operations', 'revenue from operation', 'operating revenue', 'operational revenue', 'operating income',
-        # IT / Tech / Software Revenues
-        'software development', 'software export', 'export of services', 'export software',
-        'saas revenue', 'subscription revenue', 'api revenue', 'api usage', 'platform fee',
-        'cloud consulting', 'consulting income', 'consultancy income', 'implementation revenue',
-        'it services', 'it enabled services', 'ites revenue', 'tech support revenue',
-        'annual maintenance contract', 'amc revenue', 'license fee received', 'web development', 'app development',
-        # General Sales & Service Incomes
-        'sales', 'turnover', 'gross sales', 'domestic sales', 'export sales', 'trading sales',
-        'manufacturing sales', 'service income', 'professional fee received', 'job work income',
-        'job work receipts', 'gross receipts', 'contract receipts', 'brokerage received', 'commission income'
-    ]) and not any(exp in words for exp in ['purchase', 'expense', 'expenses', 'cost', 'payable', 'paid']):
+    if _S7_REV_RX.search(name) is not None and words.isdisjoint(_S7_EXP_WORDS):
         return ScheduleIIIGroup.REVENUE_OPERATIONS
 
-    if 'revenue' in words and not any(exp in words for exp in ['purchase', 'expense', 'expenses', 'cost', 'payable', 'paid', 'unearned', 'deferred', 'advance']):
+    if 'revenue' in words and words.isdisjoint(_S7_REV_WORD_EXCL):
         return ScheduleIIIGroup.REVENUE_OPERATIONS
 
-    # When revenue/income appears in consulting context
-    if ('consulting' in name or 'consultancy' in name) and any(inc in words for inc in ['revenue', 'income', 'fee', 'receipts', 'billing']):
+    if ('consulting' in name or 'consultancy' in name) and not words.isdisjoint(_S7_CONSULT_INC_WORDS):
         return ScheduleIIIGroup.REVENUE_OPERATIONS
 
-    if any(k in name for k in [
-        'interest income', 'interest received', 'interest on fd', 'interest on fixed deposit',
-        'interest on savings', 'interest on income tax refund', 'dividend', 'dividend income',
-        'discount received', 'cash discount received', 'scrap sales', 'sale of scrap',
-        'profit on sale', 'profit on sale of asset', 'profit on sale of investments', 'forex gain',
-        'exchange fluctuation gain', 'foreign exchange gain', 'round off', 'rounding off',
-        'miscellaneous income', 'bad debt recovered', 'other income'
-    ]):
+    if _S7_OTHER_INC_RX.search(name) is not None:
         return ScheduleIIIGroup.OTHER_INCOME
 
-    # -------------------------------------------------------------------------
     # STEP 8: EMPLOYEE BENEFITS EXPENSE
-    # All IT allowances, reimbursements, welfare, and statutory contributions
-    # -------------------------------------------------------------------------
-    is_external_consultant = any(ext in name for ext in [
-        'freelance', 'subcontractor', 'consultant fee', 'consultancy fee', 'audit fee', 'director fee', 'professional fee'
-    ])
-    if not is_external_consultant:
-        if any(k in name for k in [
-            'basic salary', 'house rent allowance', 'dearness allowance', 'da allowance',
-            'special allowance', 'medical allowance', 'conveyance allowance', 'leave travel allowance',
-            'uniform allowance', 'shift allowance', 'night shift allowance', 'overtime',
-            'overtime allowance', 'on-call allowance', 'variable pay', 'incentive', 'incentives',
-            'performance bonus', 'leave encashment', 'notice pay buyout', 'intern stipend', 'stipend',
-            'work from home', 'broadband reimbursement', 'internet reimbursement',
-            'mobile reimbursement', 'fuel reimbursement', 'food coupons', 'sodexo', 'zeta',
-            'meal allowance', 'staff welfare', 'employee welfare', 'pantry', 'office snacks',
-            'tea & coffee', 'tea expenses', 'team lunch', 'team outing', 'employee engagement',
-            'festival celebration', 'gift to staff', 'swag kit', 'training & certifications',
-            'group health insurance', 'group term insurance', 'group term life', 'group mediclaim',
-            'mediclaim premium', 'staff insurance', 'employee insurance', 'pf contribution',
-            'employer pf', 'epf contribution', 'eps contribution', 'edli contribution',
-            'pf admin charges', 'esi contribution', 'employer esi', 'esic contribution',
-            'labour welfare fund', 'lwf contribution', 'gratuity expense', 'gratuity provision expense',
-            'gratuity paid', 'staff training', 'employee cost', 'employee costs', 'staff cost', 'staff costs',
-            'manpower cost', 'manpower expenses', 'personnel expenses', 'personnel cost'
-        ]) or (
-            ('lta' in words or 'hra' in words or 'wfh' in words) and not has_payable_term
-        ) or (
-            ('salary' in words or 'salaries' in words or 'wages' in words or 'remuneration' in words) and not has_payable_term
-        ) or (
-            'bonus' in words and not has_payable_term and 'provision' not in words
-        ) or (
-            'gratuity' in words and any(e in name for e in ['expense', 'charge', 'cost', 'paid', 'provision']) and not has_payable_term and 'liability' not in name
-        ) or (
-            'provident fund' in name and not has_payable_term
+    if _S8_EXT_CONS_RX.search(name) is None:
+        if (
+            _S8_EMP_RX.search(name) is not None
+            or (('lta' in words or 'hra' in words or 'wfh' in words) and not has_payable_term)
+            or (('salary' in words or 'salaries' in words or 'wages' in words or 'remuneration' in words) and not has_payable_term)
+            or ('bonus' in words and not has_payable_term and 'provision' not in words)
+            or ('gratuity' in words and _S8_GRAT_EXP_RX.search(name) is not None and not has_payable_term and 'liability' not in name)
+            or ('provident fund' in name and not has_payable_term)
         ):
             return ScheduleIIIGroup.EMPLOYEE_BENEFITS
 
-    # -------------------------------------------------------------------------
-    # STEP 9: OTHER EXPENSES (Cloud, SaaS, Subcontractors, Administrative, Selling)
-    # -------------------------------------------------------------------------
-    if any(k in name for k in [
-        # Subcontractors, Freelancers & Testing
-        'sub-contractor', 'subcontractor', 'freelance', 'tech consultancy', 'ui/ux',
-        'qa charges', 'testing charges', 'devops consulting', 'penetration testing',
-        'security audit', 'vulnerability assessment', 'soc 2 audit', 'iso certification',
-        # Legal, Professional & Audit
-        'audit fee', 'tax audit', 'statutory audit', 'internal audit', 'legal fee',
-        'legal & professional', 'legal expenses', 'advocate fee', 'professional charges',
-        'professional fees', 'consultancy charges', 'roc filing fee', 'secretarial fees',
-        # Administration, Office, Rent, Utilities
-        'rent', 'office rent', 'shop rent', 'godown rent', 'warehouse rent', 'electricity',
-        'power charges', 'power & utilities', 'power and utilities', 'utilities', 'power',
-        'water', 'water can', 'printing', 'stationery', 'postage',
-        'courier', 'telephone', 'mobile', 'internet', 'communication', 'travelling',
-        'travel', 'business travel', 'hotel accommodation', 'flight tickets', 'cab charges',
-        'conveyance', 'fuel', 'petrol', 'diesel', 'vehicle maintenance', 'vehicle repair',
-        'office maintenance', 'repair', 'repairs & maintenance', 'renovation', 'cleaning & sanitation',
-        'security service', 'security guard', 'sweeping charges', 'xerox & photocopy',
-        'pooja expenses', 'temple expenses',
-        # Selling, Marketing & Compliance
-        'advertisement', 'marketing', 'digital marketing', 'google ads', 'facebook ads',
-        'seo services', 'promotional expenses', 'publicity', 'business promotion',
-        'exhibition expenses', 'commission paid', 'brokerage', 'discount allowed',
-        'trade discount', 'bad debts', 'sundry balances written off', 'property tax',
-        'trade license fee', 'gst late fee', 'gst interest', 'insurance', 'office expenses',
-        'general expenses', 'miscellaneous expenses', 'freight outward', 'carriage outward',
-        'cartage outward', 'delivery charges'
-    ]):
+    # STEP 9: OTHER EXPENSES
+    if _S9_OTHER_EXP_RX.search(name) is not None:
         return ScheduleIIIGroup.OTHER_EXPENSES
 
-    # General fallback based on generic accounting suffixes
-    if any(k in words for k in ['expense', 'expenses', 'charges', 'fee', 'fees', 'cost', 'costs', 'loss', 'maintenance']):
+    if not words.isdisjoint(_S9_GEN_EXP_WORDS):
         return ScheduleIIIGroup.OTHER_EXPENSES
-    elif any(k in words for k in ['income', 'receipt', 'receipts', 'gain', 'discount received']):
+    elif not words.isdisjoint(_S9_GEN_INC_WORDS):
         return ScheduleIIIGroup.OTHER_INCOME
-    elif any(k in words for k in ['payable', 'due', 'liability']):
+    elif not words.isdisjoint(_S9_GEN_PAY_WORDS):
         return ScheduleIIIGroup.OTHER_CURRENT_LIABILITIES
-    elif any(k in words for k in ['receivable', 'advance', 'deposit', 'refund', 'prepaid']):
+    elif not words.isdisjoint(_S9_GEN_REC_WORDS):
         return ScheduleIIIGroup.OTHER_CURRENT_ASSETS
 
     return ScheduleIIIGroup.UNCLASSIFIED
 
 def get_account_type_for_schedule_group(group: str) -> str:
-    if group in [
-        ScheduleIIIGroup.PPE, ScheduleIIIGroup.INTANGIBLE, ScheduleIIIGroup.NON_CURRENT_INVESTMENTS,
-        ScheduleIIIGroup.TRADE_RECEIVABLES, ScheduleIIIGroup.CASH_EQUIVALENTS, ScheduleIIIGroup.INVENTORIES,
-        ScheduleIIIGroup.LONG_TERM_LOANS_ADV, ScheduleIIIGroup.OTHER_CURRENT_ASSETS
-    ]:
-        return AccountType.ASSET
-    elif group in [ScheduleIIIGroup.SHARE_CAPITAL, ScheduleIIIGroup.RESERVES_SURPLUS]:
-        return AccountType.EQUITY
-    elif group in [
-        ScheduleIIIGroup.LONG_TERM_BORROWINGS, ScheduleIIIGroup.TRADE_PAYABLES,
-        ScheduleIIIGroup.OTHER_CURRENT_LIABILITIES, ScheduleIIIGroup.SHORT_TERM_PROVISIONS,
-        ScheduleIIIGroup.SHORT_TERM_BORROWINGS
-    ]:
-        return AccountType.LIABILITY
-    elif group in [ScheduleIIIGroup.REVENUE_OPERATIONS, ScheduleIIIGroup.OTHER_INCOME]:
-        return AccountType.REVENUE
-    else:
-        return AccountType.EXPENSE
+    return _GROUP_TO_ACCOUNT_TYPE.get(group, AccountType.EXPENSE)
 
 
 def extract_account_name(row_dict: dict) -> str:
@@ -514,6 +573,7 @@ def extract_account_name(row_dict: dict) -> str:
     # 2. Particulars / Ledger generic keys (only if not a pure category label)
     for k in (
         'Particulars', 'particulars', 'Particular', 'particular',
+        'Account', 'account',
         'Ledger', 'ledger', 'Head', 'head', 'Party', 'party',
         'A/c Heads', 'a/c heads', 'Description', 'description'
     ):
@@ -655,36 +715,90 @@ class TrialBalanceService:
         coa_map = {}
         ledger_map = {}
         tb_groups = defaultdict(lambda: Decimal('0.00'))
+        invalid_amount_rows = []
+        amount_keys = ('debit', 'credit', 'dr', 'cr', 'balance', 'amount')
+        key_amount_cache = {}
+        schema_amt_keys_cache = {}
+        _ASSET_OR_EXPENSE = (AccountType.ASSET, AccountType.EXPENSE)
 
         for idx, r in enumerate(rows, start=1):
             name = extract_account_name(r)
-            if not name or name.lower() in ['total', 'totals', 'grand total']:
+            if not name or name.lower() in ('total', 'totals', 'grand total'):
                 continue
 
             dr, cr = extract_debit_credit_amounts(r)
             code = extract_account_code(r, idx)
 
+            sig = tuple(r.keys())
+            row_amt_keys = schema_amt_keys_cache.get(sig)
+            if row_amt_keys is None:
+                detected = []
+                for key in sig:
+                    is_amt_key = key_amount_cache.get(key)
+                    if is_amt_key is None:
+                        key_clean = str(key).lower().replace('_', ' ').replace('.', ' ')
+                        is_amt_key = any(token in key_clean for token in amount_keys)
+                        key_amount_cache[key] = is_amt_key
+                    if is_amt_key:
+                        detected.append(key)
+                row_amt_keys = tuple(detected)
+                schema_amt_keys_cache[sig] = row_amt_keys
+
+            invalid_fields = []
+            for key in row_amt_keys:
+                value = r[key]
+                if value is None or value == '':
+                    continue
+                if isinstance(value, int) and not isinstance(value, bool):
+                    continue
+                if isinstance(value, Decimal):
+                    if not value.is_finite():
+                        invalid_fields.append(str(key))
+                elif isinstance(value, float):
+                    if not math.isfinite(value):
+                        invalid_fields.append(str(key))
+                else:
+                    s_val = str(value).strip()
+                    if s_val and s_val not in ('-', '--', 'nil'):
+                        if parse_indian_amount(value) is None:
+                            invalid_fields.append(str(key))
+            if invalid_fields:
+                invalid_amount_rows.append({
+                    'source_reference': r.get('_source_reference') or r.get('_source_location') or f'row:{idx}',
+                    'fields': invalid_fields,
+                })
+
             schedule_group = r.get('schedule_iii_group')
-            if not schedule_group or schedule_group == ScheduleIIIGroup.UNCLASSIFIED:
+            explicit_group = bool(schedule_group and schedule_group in _VALID_SCHEDULE_III_GROUPS and schedule_group != ScheduleIIIGroup.UNCLASSIFIED)
+            if not explicit_group:
                 schedule_group = classify_schedule_iii(name)
+            is_classified = bool(schedule_group and schedule_group != ScheduleIIIGroup.UNCLASSIFIED)
+            mapping_status = 'MAPPED' if is_classified else 'UNMAPPED'
 
             total_dr += dr
             total_cr += cr
 
             net_balance = dr - cr
             bal_type = 'Dr' if net_balance >= 0 else 'Cr'
+            dr_str = str(dr)
+            cr_str = str(cr)
+            net_str = str(net_balance)
+            src_ref = r.get('_source_reference') or r.get('_source_location') or ''
             processed_accounts.append({
                 'account_code': code,
                 'account_name': name,
-                'debit': str(dr),
-                'credit': str(cr),
-                'net_balance': str(net_balance),
+                'debit': dr_str,
+                'credit': cr_str,
+                'net_balance': net_str,
                 'balance_type': bal_type,
-                'schedule_iii_group': schedule_group
+                'schedule_iii_group': schedule_group,
+                'mapping_status': mapping_status,
+                'mapping_basis': 'source_mapping' if explicit_group else 'name_heuristic',
+                'source_reference': str(src_ref)[:255] if src_ref else '',
             })
 
-            a_type = get_account_type_for_schedule_group(schedule_group)
-            if a_type in [AccountType.ASSET, AccountType.EXPENSE]:
+            a_type = _GROUP_TO_ACCOUNT_TYPE.get(schedule_group, AccountType.EXPENSE)
+            if a_type in _ASSET_OR_EXPENSE:
                 tb_groups[schedule_group] += net_balance
             else:
                 tb_groups[schedule_group] += (-net_balance)
@@ -695,16 +809,23 @@ class TrialBalanceService:
                     'account_name': name,
                     'account_type': a_type,
                     'schedule_iii_group': schedule_group,
+                    'mapping_status': mapping_status,
+                    'source_reference': str(r.get('_source_reference') or r.get('_source_location') or '')[:255],
                 }
                 ledger_map[name] = {
                     'name': name,
                     'code': code,
                     'closing_balance': abs(net_balance),
                     'closing_balance_type': bal_type,
+                    'mapping_status': mapping_status,
+                    'source_reference': str(r.get('_source_reference') or r.get('_source_location') or '')[:255],
                 }
 
         diff = total_dr - total_cr
-        if not processed_accounts:
+        if invalid_amount_rows:
+            is_balanced = False
+            status = 'INVALID_AMOUNT_DATA'
+        elif not processed_accounts:
             is_balanced = False
             status = 'NOT_COMPUTED'
         else:
@@ -738,6 +859,8 @@ class TrialBalanceService:
                             coa_id=coa_id_map.get(l_data['code']),
                             closing_balance=l_data['closing_balance'],
                             closing_balance_type=l_data['closing_balance_type'],
+                            mapping_status=l_data['mapping_status'],
+                            source_reference=l_data['source_reference'],
                         )
                         for l_name, l_data in ledger_map.items()
                     ]
@@ -782,6 +905,8 @@ class TrialBalanceService:
                             l_obj.coa_id = cid
                             l_obj.closing_balance = l_data['closing_balance']
                             l_obj.closing_balance_type = l_data['closing_balance_type']
+                            l_obj.mapping_status = l_data['mapping_status']
+                            l_obj.source_reference = l_data['source_reference']
                             update_ledgers.append(l_obj)
                         else:
                             new_ledgers.append(LedgerAccount(
@@ -791,12 +916,14 @@ class TrialBalanceService:
                                 coa_id=cid,
                                 closing_balance=l_data['closing_balance'],
                                 closing_balance_type=l_data['closing_balance_type'],
+                                mapping_status=l_data['mapping_status'],
+                                source_reference=l_data['source_reference'],
                             ))
 
                     if new_ledgers:
                         LedgerAccount.objects.bulk_create(new_ledgers, batch_size=2000)
                     if update_ledgers:
-                        LedgerAccount.objects.bulk_update(update_ledgers, ['code', 'coa_id', 'closing_balance', 'closing_balance_type'], batch_size=2000)
+                        LedgerAccount.objects.bulk_update(update_ledgers, ['code', 'coa_id', 'closing_balance', 'closing_balance_type', 'mapping_status', 'source_reference'], batch_size=2000)
 
                 payload_snapshot = processed_accounts[:5000] if len(processed_accounts) > 5000 else processed_accounts
                 snapshot = TrialBalanceSnapshot.objects.create(
@@ -830,7 +957,10 @@ class TrialBalanceService:
                         "Investigate ledger extraction omissions, unposted vouchers, or transposition errors. "
                         "Fail-closed policy: Do not finalize audit opinion or fabricate balancing entries."
                     ),
-                    source_reference=document.original_filename if document else "TB_Upload",
+                    source_reference=(
+                        "; ".join(str(item['source_reference']) for item in invalid_amount_rows[:20])
+                        if invalid_amount_rows else ("; ".join(a['source_reference'] for a in processed_accounts if a.get('source_reference'))[:255] or (document.original_filename if document else "TB_Upload"))
+                    ),
                     status=ExceptionStatus.OPEN
                 )
 
@@ -839,7 +969,7 @@ class TrialBalanceService:
         bs_assets = Decimal(fs_comp['balance_sheet']['total_assets'])
         bs_eq_liab = Decimal(fs_comp['balance_sheet']['total_equity_and_liabilities'])
         bs_variance = abs(bs_assets - bs_eq_liab)
-        bs_is_balanced = bs_variance < Decimal('1.00')
+        bs_is_balanced = bool(fs_comp['balance_sheet'].get('is_balanced'))
 
         if engagement and not bs_is_balanced:
             from apps.audit.models import ExceptionItem, ExceptionSeverity, ExceptionStatus
@@ -857,7 +987,7 @@ class TrialBalanceService:
                 recommended_action=(
                     "Reconcile unmapped ledger classifications, closing stock valuation, or reserves movement."
                 ),
-                source_reference=document.original_filename if document else "Financial_Statements_Compilation",
+                source_reference="; ".join(a['source_reference'] for a in processed_accounts if a.get('source_reference'))[:255] or (document.original_filename if document else "Financial_Statements_Compilation"),
                 status=ExceptionStatus.OPEN
             )
 
@@ -868,12 +998,15 @@ class TrialBalanceService:
             'exact_difference': str(diff),
             'is_balanced': is_balanced,
             'status': status,
+            'invalid_amount_rows': invalid_amount_rows,
             'balance_sheet_cross_check': {
                 'total_assets': str(bs_assets),
                 'total_equity_and_liabilities': str(bs_eq_liab),
                 'variance': str(bs_variance),
                 'is_balanced': bs_is_balanced,
-                'status': 'BALANCED' if bs_is_balanced else 'VARIANCE_DETECTED'
+                'has_activity': fs_comp['balance_sheet'].get('has_activity', False),
+                'mapping_review_required_count': sum(1 for account in processed_accounts if account['mapping_status'] == 'REVIEW_REQUIRED'),
+                'status': 'BALANCED' if bs_is_balanced else ('NOT_ASSESSABLE' if not fs_comp['balance_sheet'].get('has_activity', False) else 'VARIANCE_DETECTED')
             },
             'accounts': processed_accounts,
             'snapshot_id': snapshot.id if snapshot else None
@@ -893,7 +1026,7 @@ class TrialBalanceService:
             groups = defaultdict(lambda: Decimal('0.00'))
             for acc in accounts:
                 grp = acc.get('schedule_iii_group')
-                if not grp or grp == ScheduleIIIGroup.UNCLASSIFIED:
+                if not grp or grp not in _VALID_SCHEDULE_III_GROUPS or grp == ScheduleIIIGroup.UNCLASSIFIED:
                     name = acc.get('account_name') or acc.get('Particulars') or extract_account_name(acc)
                     if not name or name.lower() in ['total', 'totals', 'grand total']:
                         continue
@@ -916,6 +1049,13 @@ class TrialBalanceService:
         # Track unclassified accounts without artificial balancing plugs
         unclass = groups[ScheduleIIIGroup.UNCLASSIFIED]
         has_unclassified = abs(unclass) > Decimal('0.00')
+        mapping_review_count = 0
+        for account in accounts:
+            mapped_group = account.get('schedule_iii_group')
+            explicit_mapping = mapped_group in _VALID_SCHEDULE_III_GROUPS and mapped_group != ScheduleIIIGroup.UNCLASSIFIED
+            status = account.get('mapping_status')
+            if status in ('UNMAPPED', 'REVIEW_REQUIRED') or (not status and not explicit_mapping):
+                mapping_review_count += 1
 
         # Subledger GAAP Reclassifications for Schedule III presentation:
         # Bank Overdraft (Negative Cash & Bank -> Short-Term Borrowings)
@@ -946,8 +1086,8 @@ class TrialBalanceService:
         tot_exp = c_mat + emp_exp + fin_cost + depn + oth_exp
 
         pbt = tot_rev - tot_exp
-        tax_prov = (pbt * Decimal('0.25')).quantize(Decimal('0.01')) if pbt > Decimal('0.00') else Decimal('0.00')
-        pat = pbt - tax_prov
+        tax_expense = max(Decimal('0.00'), groups[ScheduleIIIGroup.TAX_EXPENSE])
+        pat = pbt - tax_expense
 
         # 2. Balance Sheet - Equity & Liabilities
         share_cap = max(Decimal('0.00'), groups[ScheduleIIIGroup.SHARE_CAPITAL])
@@ -963,7 +1103,7 @@ class TrialBalanceService:
         st_borrowings = max(Decimal('0.00'), groups[ScheduleIIIGroup.SHORT_TERM_BORROWINGS])
         trade_payables = max(Decimal('0.00'), groups[ScheduleIIIGroup.TRADE_PAYABLES])
         oth_cur_liab = max(Decimal('0.00'), groups[ScheduleIIIGroup.OTHER_CURRENT_LIABILITIES])
-        st_prov = max(Decimal('0.00'), groups[ScheduleIIIGroup.SHORT_TERM_PROVISIONS]) + tax_prov
+        st_prov = max(Decimal('0.00'), groups[ScheduleIIIGroup.SHORT_TERM_PROVISIONS])
         current_liabilities = st_borrowings + trade_payables + oth_cur_liab + st_prov
 
         total_equity_and_liabilities = shareholders_funds + non_current_liabilities + current_liabilities
@@ -986,7 +1126,24 @@ class TrialBalanceService:
         total_assets = non_current_assets + current_assets
 
         bs_diff = abs(total_equity_and_liabilities - total_assets)
-        is_balanced = (bs_diff < Decimal('1.00')) and not has_unclassified
+        has_balance_sheet_activity = any(
+            abs(groups[group]) > Decimal('0.00')
+            for group in (
+                ScheduleIIIGroup.PPE, ScheduleIIIGroup.INTANGIBLE, ScheduleIIIGroup.NON_CURRENT_INVESTMENTS,
+                ScheduleIIIGroup.DEFERRED_TAX_ASSET, ScheduleIIIGroup.LONG_TERM_LOANS_ADV,
+                ScheduleIIIGroup.INVENTORIES, ScheduleIIIGroup.TRADE_RECEIVABLES, ScheduleIIIGroup.CASH_EQUIVALENTS,
+                ScheduleIIIGroup.SHORT_TERM_LOANS, ScheduleIIIGroup.OTHER_CURRENT_ASSETS,
+                ScheduleIIIGroup.SHARE_CAPITAL, ScheduleIIIGroup.RESERVES_SURPLUS,
+                ScheduleIIIGroup.LONG_TERM_BORROWINGS, ScheduleIIIGroup.DEFERRED_TAX_LIABILITY,
+                ScheduleIIIGroup.LONG_TERM_PROVISIONS, ScheduleIIIGroup.SHORT_TERM_BORROWINGS,
+                ScheduleIIIGroup.TRADE_PAYABLES, ScheduleIIIGroup.OTHER_CURRENT_LIABILITIES,
+                ScheduleIIIGroup.SHORT_TERM_PROVISIONS,
+            )
+        )
+        is_balanced = (
+            (bs_diff < Decimal('1.00')) and not has_unclassified and has_balance_sheet_activity and mapping_review_count == 0
+            and total_assets > Decimal('0.00') and total_equity_and_liabilities > Decimal('0.00')
+        )
 
         # 4. Mandatory Statutory Schedule III Analytical Ratios & Operating Cycle Formulas
         # Handled with complete Division I & II statutory definitions, explicit None for 0-denominators / negative equity
@@ -1074,7 +1231,10 @@ class TrialBalanceService:
                     'total_assets': str(total_assets)
                 },
                 'is_balanced': is_balanced,
-                'difference': str(bs_diff)
+                'difference': str(bs_diff),
+                'has_activity': has_balance_sheet_activity,
+                'has_unclassified_balance': has_unclassified,
+                'mapping_review_required_count': mapping_review_count,
             },
             'profit_and_loss': {
                 'revenue_from_operations': str(rev_ops),
@@ -1096,8 +1256,8 @@ class TrialBalanceService:
                 },
                 'profit_before_tax': str(pbt),
                 'pbt': str(pbt),
-                'tax_expense': str(tax_prov),
-                'tax_provision': str(tax_prov),
+                'tax_expense': str(tax_expense),
+                'tax_provision': '0.00',
                 'profit_after_tax': str(pat),
                 'pat': str(pat)
             },
@@ -1258,8 +1418,8 @@ class GeneralLedgerScrutinyService:
             if not date_val:
                 date_val = engagement.financial_year.end_date
 
-            vch_num = 'JV-001'
-            for k in ['Voucher_No', 'voucher_no', 'Voucher No', 'voucher no', 'Document_Ref', 'document_ref', 'vch no', 'Ref No', 'Invoice No', 'Bill No']:
+            vch_num = f"ROW-{obj.row_index}"
+            for k in ['Voucher_No', 'voucher_no', 'Voucher No', 'voucher no', 'vch no', 'Document_Ref', 'document_ref', 'Chq / Ref No', 'Ref No', 'Invoice No', 'Bill No']:
                 if k in data and data[k]:
                     vch_num = str(data[k]).strip()
                     break
@@ -1359,21 +1519,23 @@ class GeneralLedgerScrutinyService:
         if created_txns:
             created_txns = Transaction.objects.bulk_create(created_txns)
 
-            # Recalculate true cumulative closing balances and Dr/Cr balance types for all involved ledgers
-            involved_ledgers = set(txn.ledger_account for txn in created_txns if txn.ledger_account)
-            for ledger in involved_ledgers:
-                ledger_txns = Transaction.objects.filter(ledger_account=ledger, engagement=engagement)
-                total_dr = sum((t.debit_amount for t in ledger_txns), Decimal('0.00'))
-                total_cr = sum((t.credit_amount for t in ledger_txns), Decimal('0.00'))
-                net = total_dr - total_cr
-                ledger.closing_balance = abs(net)
-                ledger.closing_balance_type = 'Dr' if net >= Decimal('0.00') else 'Cr'
-                ledger.save(update_fields=['closing_balance', 'closing_balance_type'])
+            # Recalculate closing balances from GL transactions ONLY when no authoritative Trial Balance exists
+            # (when a Trial Balance exists, its closing balances already incorporate Opening + Period Movements).
+            has_existing_tb = TrialBalanceSnapshot.objects.filter(engagement=engagement).exists()
+            if not has_existing_tb:
+                involved_ledgers = set(txn.ledger_account for txn in created_txns if txn.ledger_account)
+                for ledger in involved_ledgers:
+                    ledger_txns = Transaction.objects.filter(ledger_account=ledger, engagement=engagement)
+                    total_dr = sum((t.debit_amount for t in ledger_txns), Decimal('0.00'))
+                    total_cr = sum((t.credit_amount for t in ledger_txns), Decimal('0.00'))
+                    net = total_dr - total_cr
+                    ledger.closing_balance = abs(net)
+                    ledger.closing_balance_type = 'Dr' if net >= Decimal('0.00') else 'Cr'
+                    ledger.save(update_fields=['closing_balance', 'closing_balance_type'])
 
-            # If no TrialBalanceSnapshot exists for this engagement, generate authoritative snapshot from General Ledger transactions
-            if not TrialBalanceSnapshot.objects.filter(engagement=engagement).exists():
+                # Synthesize authoritative TrialBalanceSnapshot from General Ledger transactions
                 accounts_snapshot = []
-                all_company_ledgers = LedgerAccount.objects.filter(company=engagement.company)
+                all_company_ledgers = LedgerAccount.objects.filter(company=engagement.company).select_related('coa')
                 tot_dr = Decimal('0.00')
                 tot_cr = Decimal('0.00')
                 for l in all_company_ledgers:
@@ -1381,13 +1543,21 @@ class GeneralLedgerScrutinyService:
                     cr_amt = l.closing_balance if l.closing_balance_type == 'Cr' else Decimal('0.00')
                     tot_dr += dr_amt
                     tot_cr += cr_amt
-                    major_head = l.coa.account_type if l.coa else ('EXPENSES' if dr_amt > 0 else 'LIABILITIES')
-                    sub_head = l.coa.schedule_iii_group if l.coa else ('OPERATING_EXPENSES' if dr_amt > 0 else 'CURRENT_LIABILITIES')
+                    sch_grp = l.coa.schedule_iii_group if l.coa else classify_schedule_iii(l.name)
+                    major_head = l.coa.account_type if l.coa else get_account_type_for_schedule_group(sch_grp)
                     accounts_snapshot.append({
+                        'account_code': l.code or '',
+                        'account_name': l.name,
                         'code': l.code or '',
                         'name': l.name,
+                        'debit': str(dr_amt),
+                        'credit': str(cr_amt),
+                        'net_balance': str(dr_amt - cr_amt),
+                        'balance_type': l.closing_balance_type,
+                        'schedule_iii_group': sch_grp,
+                        'mapping_status': 'MAPPED' if sch_grp != ScheduleIIIGroup.UNCLASSIFIED else 'UNMAPPED',
                         'major_head': major_head,
-                        'sub_head': sub_head,
+                        'sub_head': sch_grp,
                         'closing_balance': str(l.closing_balance),
                         'closing_balance_type': l.closing_balance_type,
                         'debit_amount': str(dr_amt),
@@ -1455,7 +1625,12 @@ class GeneralLedgerScrutinyService:
                     flags.append("ROUND_NUMBER_PAYMENT")
 
             # 2. Section 40A(3) Cash limit check (> ₹10,000 in cash payment)
-            is_cash_voucher = 'cash' in acc_name_lower or 'cash' in (txn.counterparty or '').lower()
+            narration_low = (txn.narration or '').lower()
+            is_cash_voucher = (
+                'cash' in acc_name_lower
+                or 'cash' in (txn.counterparty or '').lower()
+                or any(p in narration_low for p in ['cash paid', 'paid in cash', 'by cash', 'cash payment', 'petty cash'])
+            )
             if is_cash_voucher and amt > Decimal('10000.00'):
                 flags.append("SECTION_40A3_CASH_LIMIT_EXCEEDED")
 

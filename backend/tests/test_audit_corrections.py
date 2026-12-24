@@ -73,3 +73,17 @@ def test_gst_blocked_credit_rule():
     assert len(corrections) == 1
     assert corrections[0]["amount"] == 18000.00
     assert corrections[0]["severity"] == "HIGH"
+
+
+def test_debtor_provisioning_rule_time_barred_and_doubtful():
+    from apps.audit.corrections.rules import DebtorProvisioningRule
+    rule = DebtorProvisioningRule()
+    context = {
+        "debtors_aging": [
+            {"age_days": 1460, "amount": Decimal("20000.00")},  # > 3 years: 100% = 20,000
+            {"age_days": 500, "amount": Decimal("10000.00")},   # > 1 year: 50% = 5,000
+        ]
+    }
+    corrections = rule.evaluate(context)
+    assert len(corrections) == 1
+    assert corrections[0]["amount"] == 25000.00

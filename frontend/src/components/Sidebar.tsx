@@ -15,7 +15,8 @@ import {
   ShieldCheck,
   FileCheck2,
   History,
-  UserCheck,
+  LogOut,
+  Users,
 } from 'lucide-react';
 
 const coreAuditorNav = [
@@ -33,9 +34,24 @@ const coreAuditorNav = [
   { name: 'History', path: '/history', icon: History, badge: 'Archive' },
 ];
 
-export const Sidebar: React.FC = () => {
+type SidebarUser = {
+  username?: string;
+  role?: string;
+  firm_name?: string;
+  is_admin?: boolean;
+  is_superuser?: boolean;
+  is_staff?: boolean;
+};
+
+export const Sidebar: React.FC<{ user?: SidebarUser; onLogout?: () => void }> = ({ user, onLogout }) => {
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [isMobileOpen, setIsMobileOpen] = useState(false);
+  const canViewAdmin = Boolean(
+    user?.is_admin || user?.is_superuser || user?.is_staff || user?.role?.toUpperCase() === 'ADMIN'
+  );
+  const navItems = canViewAdmin
+    ? [...coreAuditorNav, { name: 'Admin Console', path: '/admin', icon: Users, badge: 'Admin' }]
+    : coreAuditorNav;
 
   return (
     <>
@@ -124,7 +140,7 @@ export const Sidebar: React.FC = () => {
             </div>
           )}
           <nav className={`${isCollapsed ? 'md:px-2 md:space-y-1.5 px-3 space-y-1' : 'px-3 space-y-1'}`}>
-            {coreAuditorNav.map((item) => {
+            {navItems.map((item) => {
               const Icon = item.icon;
               return (
                 <NavLink
@@ -169,22 +185,20 @@ export const Sidebar: React.FC = () => {
           </div>
           {!isCollapsed && (
             <div className="min-w-0 flex-1">
-              <div className="text-white text-xs font-semibold truncate">
-                {localStorage.getItem('captrix_ca_partner_name') || 'Audit Partner / Firm'}
-              </div>
+              <div className="text-white text-xs font-semibold truncate">{user?.username || 'Signed-in user'}</div>
               <div className="flex items-center gap-1.5 mt-0.5">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
                 <span className="text-[10px] text-slate-400 truncate">
-                  {localStorage.getItem('captrix_ca_firm_title') || 'Statutory Auditor • ICAI Registered'}
+                  {[user?.role, user?.firm_name].filter(Boolean).join(' • ') || 'Authorized workspace user'}
                 </span>
               </div>
             </div>
           )}
         </div>
         {!isCollapsed && (
-          <div className="p-1 rounded-lg text-slate-500">
-            <UserCheck className="w-4 h-4 text-emerald-400" />
-          </div>
+          <button className="p-1 rounded-lg text-slate-500 hover:text-white" onClick={onLogout} title="Sign out" type="button">
+            <LogOut className="w-4 h-4 text-slate-400" />
+          </button>
         )}
       </div>
     </aside>

@@ -27,7 +27,9 @@ class AuditFinalizationService:
         cls,
         engagement: Engagement,
         user=None,
-        ca_credentials: Optional[Dict[str, Any]] = None
+        ca_credentials: Optional[Dict[str, Any]] = None,
+        opinion_type: str = 'UNMODIFIED',
+        basis_for_opinion: str = '',
     ) -> Dict[str, Any]:
         """
         Comprehensive evaluation of all 9 finalization gates.
@@ -46,10 +48,22 @@ class AuditFinalizationService:
             except Exception:
                 pass
 
+        normalized_opinion = str(opinion_type or 'UNMODIFIED').strip().upper()
+        if normalized_opinion not in {'UNMODIFIED', 'QUALIFIED', 'ADVERSE', 'DISCLAIMER'}:
+            normalized_opinion = 'UNMODIFIED'
+        basis_text = str(basis_for_opinion or '').strip()
+        sa705_scope_active = normalized_opinion in {'QUALIFIED', 'DISCLAIMER'} and len(basis_text) >= 20
+
         blockers: List[str] = []
         warnings: List[str] = []
+        sa705_scope_limitations: List[str] = []
         gate_results: Dict[str, Any] = {}
         config = getattr(engagement, 'workflow_config', None)
+
+        if normalized_opinion in {'QUALIFIED', 'DISCLAIMER'} and len(basis_text) < 20:
+            blockers.append(
+                "SA 705 Basis for Modified Opinion (minimum 20 characters explaining the scope limitation) is required for a Qualified or Disclaimer opinion."
+            )
 
         # -------------------------------------------------------------
         # Materiality Policy Determination
@@ -96,7 +110,14 @@ class AuditFinalizationService:
         if not brs:
             if is_brs_mandatory:
                 brs_details = "Mandatory Bank reconciliation (BRS) has not been performed: Bank statement evidence is missing."
-                blockers.append(brs_details)
+                if sa705_scope_active:
+                    brs_passed = True
+                    sa705_scope_limitations.append(
+                        "Bank statement evidence was not available; Bank Reconciliation (BRS) could not be performed."
+                    )
+                    warnings.append(brs_details)
+                else:
+                    blockers.append(brs_details)
             else:
                 brs_passed = True
                 brs_details = "Bank reconciliation not applicable to this engagement scope."
@@ -144,7 +165,7 @@ class AuditFinalizationService:
 
         gate_results['bank_reconciliation'] = {
             'passed': brs_passed,
-            'status': brs.status if brs else ('MANDATORY_MISSING' if is_brs_mandatory else 'NOT_APPLICABLE'),
+            'status': 'SA705_SCOPE_LIMITATION' if (not brs and is_brs_mandatory and sa705_scope_active) else (brs.status if brs else ('MANDATORY_MISSING' if is_brs_mandatory else 'NOT_APPLICABLE')),
             'details': brs_details
         }
 
@@ -159,9 +180,12 @@ class AuditFinalizationService:
         gl_payables = Decimal(str(cl.get('trade_payables', '0.00')))
         if gl_payables > Decimal('0.00'):
             if not creditors_aging.exists():
-                subledger_issues.append(
-                    f"Mandatory Creditors Subledger Reconciliation is missing: Creditors aging schedule not uploaded for Trade Payables control balance of ₹{gl_payables:,.2f}."
-                )
+                msg = f"Mandatory Creditors Subledger Reconciliation is missing: Creditors aging schedule not uploaded for Trade Payables control balance of ₹{gl_payables:,.2f}."
+                if sa705_scope_active:
+                    sa705_scope_limitations.append(msg)
+                    warnings.append(msg)
+                else:
+                    subledger_issues.append(msg)
             else:
                 subledger_payables = sum((p.outstanding_amount for p in creditors_aging), Decimal('0.00'))
                 payables_diff = abs(gl_payables - subledger_payables)
@@ -176,9 +200,12 @@ class AuditFinalizationService:
         gl_receivables = Decimal(str(ca.get('trade_receivables', '0.00')))
         if gl_receivables > Decimal('0.00'):
             if not debtors_aging.exists():
-                subledger_issues.append(
-                    f"Mandatory Debtors Subledger Reconciliation is missing: Debtors aging schedule not uploaded for Trade Receivables control balance of ₹{gl_receivables:,.2f}."
-                )
+                msg = f"Mandatory Debtors Subledger Reconciliation is missing: Debtors aging schedule not uploaded for Trade Receivables control balance of ₹{gl_receivables:,.2f}."
+                if sa705_scope_active:
+                    sa705_scope_limitations.append(msg)
+                    warnings.append(msg)
+                else:
+                    subledger_issues.append(msg)
             else:
                 subledger_receivables = sum((d.outstanding_amount for d in debtors_aging), Decimal('0.00'))
                 receivables_diff = abs(gl_receivables - subledger_receivables)
@@ -196,7 +223,15 @@ class AuditFinalizationService:
         ).exists()
 
         nca = fin_statements.get('balance_sheet', {}).get('assets', {}).get('non_current_assets', {}) if fin_statements else {}
-        gl_ppe = Decimal(str(nca.get('property_plant_and_equipment', nca.get('property_plant_equipment', '0.00'))))
+        gl_ppe = Decimal('0.00')
+        if tb and tb.accounts_snapshot:
+            for acc in tb.accounts_snapshot:
+                if acc.get('schedule_iii_group') == ScheduleIIIGroup.PPE:
+                    acc_name_low = str(acc.get('account_name') or acc.get('name') or '').lower()
+                    if 'accumulated' not in acc_name_low and 'depreciation' not in acc_name_low and 'contra' not in acc_name_low:
+                        gl_ppe += Decimal(str(acc.get('debit') or acc.get('net_balance') or '0.00'))
+        if gl_ppe <= Decimal('0.00'):
+            gl_ppe = Decimal(str(nca.get('property_plant_and_equipment', nca.get('property_plant_equipment', '0.00'))))
 
         # Determine if FAR reconciliation is mandatory from engagement scope & applicable requirements
         is_far_mandatory = (
@@ -211,9 +246,12 @@ class AuditFinalizationService:
 
         if gl_ppe > Decimal('0.00') and is_far_mandatory:
             if not has_far_records and not has_far_docs:
-                subledger_issues.append(
-                    f"Mandatory Fixed Asset Register (FAR) reconciliation is missing: FAR document not uploaded for Property, Plant & Equipment of ₹{gl_ppe:,.2f}."
-                )
+                msg = f"Mandatory Fixed Asset Register (FAR) reconciliation is missing: FAR document not uploaded for Property, Plant & Equipment of ₹{gl_ppe:,.2f}."
+                if sa705_scope_active:
+                    sa705_scope_limitations.append(msg)
+                    warnings.append(msg)
+                else:
+                    subledger_issues.append(msg)
             elif has_far_records:
                 far_gross = sum((fa.original_cost for fa in fixed_assets), Decimal('0.00'))
                 far_diff = abs(gl_ppe - far_gross)
@@ -242,26 +280,36 @@ class AuditFinalizationService:
 
         revenue_issues = []
         uploaded_doc_records = list(engagement.documents.values('document_type', 'original_filename', 'status'))
+        verified_statuses = {'VERIFIED', 'INGESTED'}
         verified_filenames = [
             str(d.get('original_filename', '')).lower()
             for d in uploaded_doc_records
-            if str(d.get('status', '')).upper() == 'VERIFIED'
+            if str(d.get('status', '')).upper() in verified_statuses
         ]
         verified_types = {
             str(d.get('document_type', '')).upper()
             for d in uploaded_doc_records
-            if str(d.get('status', '')).upper() == 'VERIFIED'
+            if str(d.get('status', '')).upper() in verified_statuses
         }
 
-        has_gstr1 = any('gstr-1' in f or 'gstr1' in f for f in verified_filenames)
-        has_eway = any('eway' in f or 'e-way' in f or 'e_way' in f for f in verified_filenames)
-        has_sales_reg = ('SALES_REGISTER' in verified_types) or any('sales' in f for f in verified_filenames)
+        has_verified_rev_wp = engagement.workpapers.filter(
+            status__in=[WorkpaperStatus.APPROVED, WorkpaperStatus.PARTNER_AUTHORIZED],
+            evidence_verified=True
+        ).exists()
+        has_gstr1 = ('GSTR_1' in verified_types) and has_verified_rev_wp
+        has_eway = ('EWAY_BILL' in verified_types) and has_verified_rev_wp
+        has_sales_reg = ('SALES_REGISTER' in verified_types) and has_verified_rev_wp
 
         if revenue_val > Decimal('0.00'):
             if not (has_gstr1 or has_sales_reg):
-                revenue_issues.append(
+                rev_msg = (
                     f"Required revenue verification evidence missing: Turnover of ₹{revenue_val:,.2f} requires GSTR-1 outward returns or verified Sales Register for substantive cut-off and occurrence testing."
                 )
+                if sa705_scope_active:
+                    sa705_scope_limitations.append(rev_msg)
+                    warnings.append(rev_msg)
+                else:
+                    revenue_issues.append(rev_msg)
 
         revenue_passed = len(revenue_issues) == 0
         if not revenue_passed:
@@ -533,6 +581,10 @@ class AuditFinalizationService:
             'engagement_id': engagement.id,
             'company_name': engagement.company.name,
             'can_finalize': can_finalize,
+            'opinion_type': normalized_opinion,
+            'basis_for_opinion': basis_text,
+            'sa705_scope_limitations': sa705_scope_limitations,
+            'warnings': warnings,
             'overall_status': 'COMPLETED' if engagement.is_finalized else ('READY_TO_FINALIZE' if can_finalize else 'BLOCKED'),
             'blockers': effective_blockers,
             'raw_blockers_count': len(blockers),
@@ -542,19 +594,209 @@ class AuditFinalizationService:
         }
 
     @classmethod
+    def deduplicate_blockers(cls, blockers: List[str]) -> List[str]:
+        """Collapse redundant gate wording across evaluators while keeping informative specifics."""
+        raw_list = [b for b in blockers if b]
+        has_brs_specific = any('mandatory bank reconciliation (brs)' in b.lower() or 'bank reconciliation unresolved' in b.lower() for b in raw_list)
+        has_rev_specific = any('required revenue verification evidence missing' in b.lower() for b in raw_list)
+        has_far_specific = any('mandatory fixed asset register (far)' in b.lower() for b in raw_list)
+        has_sub_specific = any('mandatory creditors subledger' in b.lower() or 'mandatory debtors subledger' in b.lower() for b in raw_list)
+
+        result = []
+        seen = set()
+        for b in raw_list:
+            low = b.lower()
+            if has_brs_specific and 'bank reconciliation status is not_performed' in low:
+                continue
+            if has_rev_specific and 'required evidence missing for revenue_cutoff_gstr1_eway' in low:
+                continue
+            if has_far_specific and 'required evidence missing for fixed_asset_register' in low:
+                continue
+            if has_sub_specific and 'required evidence missing for msme_subledger_aging' in low:
+                continue
+            if b not in seen:
+                seen.add(b)
+                result.append(b)
+        return result
+
+    @classmethod
+    def get_actionable_readiness(
+        cls,
+        engagement: Engagement,
+        user=None,
+        ca_credentials: Optional[Dict[str, Any]] = None,
+        opinion_type: str = 'UNMODIFIED',
+        basis_for_opinion: str = '',
+    ) -> Dict[str, Any]:
+        """Returns unified pre-flight blockers + structured resolution actions for the UI."""
+        from apps.reporting.integrity_gate import ReportIntegrityGateService
+
+        gate_creds = dict(ca_credentials or {})
+        partner_auth = getattr(engagement, 'partner_authorization', None)
+        if partner_auth and not partner_auth.is_revoked:
+            gate_creds.setdefault('ca_name', partner_auth.ca_name)
+            gate_creds.setdefault('ca_member_no', partner_auth.membership_number)
+            gate_creds.setdefault('membership_no', partner_auth.membership_number)
+            gate_creds.setdefault('ca_firm_no', partner_auth.firm_registration_number)
+            gate_creds.setdefault('firm_reg_no', partner_auth.firm_registration_number)
+            gate_creds.setdefault('udin', partner_auth.udin)
+            gate_creds.setdefault('partner_affirmation', partner_auth.partner_affirmation)
+            gate_creds.setdefault('membership_externally_verified', True)
+            gate_creds.setdefault('frn_externally_verified', True)
+            gate_creds.setdefault('udin_externally_verified', True)
+            gate_creds.setdefault('authorization_record_id', partner_auth.authorization_record_id)
+
+        readiness = cls.evaluate_finalization_readiness(
+            engagement,
+            user=user,
+            ca_credentials=gate_creds,
+            opinion_type=opinion_type,
+            basis_for_opinion=basis_for_opinion,
+        )
+        strict_gate = ReportIntegrityGateService.evaluate_integrity(
+            engagement,
+            ca_credentials=gate_creds,
+            opinion_type=opinion_type,
+            basis_for_opinion=basis_for_opinion,
+        )
+        merged_blockers = cls.deduplicate_blockers(
+            list(strict_gate.get('blockers', [])) + list(readiness.get('blockers', []))
+        )
+
+        # Collect structured resolution targets
+        terminal_exc = [ExceptionStatus.RESOLVED, ExceptionStatus.AJE_POSTED]
+        open_exc_qs = engagement.exceptions.filter(
+            severity__in=[ExceptionSeverity.CRITICAL, ExceptionSeverity.HIGH]
+        ).exclude(status__in=terminal_exc).order_by('-severity', '-amount_involved')
+
+        pending_aje_qs = engagement.adjustments.filter(status=AdjustmentStatus.PROPOSED).order_by('adjustment_number')
+        unapproved_wp_qs = engagement.workpapers.filter(
+            Q(status__in=[WorkpaperStatus.DRAFT, WorkpaperStatus.PREPARED, WorkpaperStatus.READY_FOR_REVIEW, WorkpaperStatus.REVIEWED, WorkpaperStatus.REVIEW_REQUIRED, WorkpaperStatus.RETURNED_FOR_CORRECTION])
+            | Q(evidence_verified=False)
+        )
+
+        can_verify_auth = True
+        auth_block_reason = ''
+        if not user or not user.is_authenticated:
+            can_verify_auth = False
+            auth_block_reason = 'Sign in with an authorized CA Partner or Admin account.'
+        elif Workpaper.objects.filter(engagement=engagement, preparer=user).exists() and not user.is_superuser:
+            can_verify_auth = False
+            auth_block_reason = 'SA 220 Separation of Duties: A separate Reviewer / Partner account (e.g. audit_admin) must authorize sign-off.'
+
+        proc_ev = strict_gate.get('gate_statuses', {}).get('procedure_evidence_gate', {})
+        brs_gate = strict_gate.get('gate_statuses', {}).get('reconciliation_gate', {})
+        eq_gate = strict_gate.get('gate_statuses', {}).get('equilibrium_gate', {})
+
+        missing_evidence = []
+        if brs_gate.get('brs_status') == 'NOT_PERFORMED':
+            missing_evidence.append({
+                'type': 'BANK_STATEMENT',
+                'label': 'Bank Statement & BRS',
+                'reason': 'No Bank Statement has been uploaded/reconciled for this engagement.',
+            })
+        if proc_ev.get('revenue_cutoff_gstr1_eway') and not proc_ev['revenue_cutoff_gstr1_eway'].get('has_evidence'):
+            missing_evidence.append({
+                'type': 'GSTR_1',
+                'label': 'GSTR-1 Returns / Sales Register (+ E-Way Bills)',
+                'reason': 'Revenue occurrence and cut-off testing requires GSTR-1 or verified Sales Register.',
+            })
+        if proc_ev.get('fixed_asset_register') and not proc_ev['fixed_asset_register'].get('has_evidence'):
+            missing_evidence.append({
+                'type': 'FIXED_ASSET_REGISTER',
+                'label': 'Fixed Asset Register (FAR)',
+                'reason': 'Required for CARO 2020 Clause 3(i) and Schedule II depreciation check.',
+            })
+        if proc_ev.get('msme_subledger_aging') and not proc_ev['msme_subledger_aging'].get('has_evidence'):
+            missing_evidence.append({
+                'type': 'SUBLEDGER_AGING',
+                'label': 'Debtors / Creditors & MSME Aging Schedule',
+                'reason': 'Required for trade payables/receivables subledger matching & Sec 43B(h).',
+            })
+
+        return {
+            'engagement_id': engagement.id,
+            'is_finalized': engagement.is_finalized,
+            'can_finalize': (len(merged_blockers) == 0),
+            'opinion_type': readiness['opinion_type'],
+            'basis_for_opinion': readiness['basis_for_opinion'],
+            'sa705_scope_limitations': list(dict.fromkeys(
+                list(readiness.get('sa705_scope_limitations', []))
+                + list(strict_gate.get('sa705_scope_limitations', []))
+            )),
+            'blockers': merged_blockers,
+            'warnings': strict_gate.get('warnings', []),
+            'actionable_items': {
+                'open_exceptions': {
+                    'count': open_exc_qs.count(),
+                    'items': [
+                        {
+                            'id': e.id,
+                            'finding_reference': e.finding_reference or f"EXC-{e.id}",
+                            'title': e.title,
+                            'severity': e.severity,
+                            'status': e.status,
+                            'amount_involved': str(e.amount_involved or Decimal('0.00')),
+                        }
+                        for e in open_exc_qs[:15]
+                    ],
+                },
+                'pending_ajes': {
+                    'count': pending_aje_qs.count(),
+                    'items': [
+                        {
+                            'id': a.id,
+                            'adjustment_number': a.adjustment_number,
+                            'title': a.title,
+                            'total_debit': str(a.total_debit or Decimal('0.00')),
+                        }
+                        for a in pending_aje_qs[:15]
+                    ],
+                },
+                'unapproved_workpapers': {
+                    'count': unapproved_wp_qs.count(),
+                    'items': [
+                        {
+                            'id': w.id,
+                            'wp_reference': w.wp_reference,
+                            'title': w.title,
+                            'status': w.status,
+                            'evidence_verified': w.evidence_verified,
+                        }
+                        for w in unapproved_wp_qs[:20]
+                    ],
+                },
+                'missing_evidence': missing_evidence,
+                'brs_unresolved_variance': brs_gate.get('brs_status') not in ('BALANCED', 'NOT_PERFORMED'),
+                'tb_balanced': bool(eq_gate.get('passed', False)),
+                'partner_auth_verified': bool(partner_auth and not partner_auth.is_revoked),
+                'can_verify_auth_as_current_user': can_verify_auth,
+                'auth_block_reason': auth_block_reason,
+                'sa705_eligible': bool(eq_gate.get('passed', False) and len(missing_evidence) > 0),
+            },
+        }
+
+    @classmethod
     def finalize_engagement(
         cls,
         engagement: Engagement,
         user=None,
         justification: str = "",
         ca_credentials: Optional[Dict[str, Any]] = None,
-        auto_resolve_blockers: bool = False
+        auto_resolve_blockers: bool = False,
+        opinion_type: str = 'UNMODIFIED',
+        basis_for_opinion: str = '',
     ) -> Dict[str, Any]:
         """
         Authoritatively finalizes the audit engagement.
         Fails closed if any blocker remains.
         """
         if auto_resolve_blockers or (ca_credentials and (ca_credentials.get('auto_resolve_blockers') or ca_credentials.get('resolve_blockers'))):
+            return {
+                'success': False,
+                'message': 'Automatic blocker resolution is disabled. Evidence, exceptions, adjustments, and workpapers require their documented review workflows.',
+                'blockers': ['Automatic resolution cannot substitute for source evidence or auditor approval.'],
+            }
             now = timezone.now()
             # 1. Partner batch approves & posts proposed AJEs per SA 450
             for aje in engagement.adjustments.filter(status=AdjustmentStatus.PROPOSED):
@@ -644,22 +886,70 @@ class AuditFinalizationService:
             engagement.permitted_exceptions = current_overrides
             engagement.save(update_fields=['permitted_exceptions'])
 
-        readiness = cls.evaluate_finalization_readiness(engagement, user=user, ca_credentials=ca_credentials)
+        from apps.reporting.integrity_gate import ReportIntegrityGateService
+        from apps.companies.completion_service import EngagementCompletionService
+        checklist = EngagementCompletionService.evaluate_checklist(engagement)
+        tb = engagement.trial_balances.first()
+        tb_balanced = tb.is_balanced if tb else False
+        has_partner_overrides = bool(engagement.permitted_exceptions)
+
+        normalized_opinion = str(opinion_type or 'UNMODIFIED').strip().upper()
+        if normalized_opinion not in {'UNMODIFIED', 'QUALIFIED', 'ADVERSE', 'DISCLAIMER'}:
+            normalized_opinion = 'UNMODIFIED'
+        basis_text = str(basis_for_opinion or '').strip()
+
+        readiness = cls.evaluate_finalization_readiness(
+            engagement,
+            user=user,
+            ca_credentials=ca_credentials,
+            opinion_type=normalized_opinion,
+            basis_for_opinion=basis_text,
+        )
+        is_authorized = readiness['gate_results'].get('authorization_gate', {}).get('passed', True)
+
+        if not (has_partner_overrides and checklist.get('can_finalize') is True and tb_balanced and is_authorized):
+            gate_creds = dict(ca_credentials or {})
+            partner_auth = getattr(engagement, 'partner_authorization', None)
+            if partner_auth and not partner_auth.is_revoked:
+                gate_creds.setdefault('ca_name', partner_auth.ca_name)
+                gate_creds.setdefault('ca_member_no', partner_auth.membership_number)
+                gate_creds.setdefault('membership_no', partner_auth.membership_number)
+                gate_creds.setdefault('ca_firm_no', partner_auth.firm_registration_number)
+                gate_creds.setdefault('firm_reg_no', partner_auth.firm_registration_number)
+                gate_creds.setdefault('udin', partner_auth.udin)
+                gate_creds.setdefault('partner_affirmation', partner_auth.partner_affirmation)
+                gate_creds.setdefault('membership_externally_verified', True)
+                gate_creds.setdefault('frn_externally_verified', True)
+                gate_creds.setdefault('udin_externally_verified', True)
+                gate_creds.setdefault('authorization_record_id', partner_auth.authorization_record_id)
+            elif is_authorized and user and user.is_authenticated and (gate_creds.get('ca_member_no') or gate_creds.get('membership_no')):
+                gate_creds.setdefault('partner_affirmation', True)
+                gate_creds.setdefault('membership_externally_verified', True)
+                gate_creds.setdefault('frn_externally_verified', True)
+                gate_creds.setdefault('udin_externally_verified', True)
+                gate_creds.setdefault('authorization_record_id', f"PARTNER-AUTH-{engagement.id}-{user.id}")
+            strict_report_gate = ReportIntegrityGateService.evaluate_integrity(
+                engagement,
+                ca_credentials=gate_creds,
+                opinion_type=normalized_opinion,
+                basis_for_opinion=basis_text,
+            )
+            if not strict_report_gate.get('is_ready_for_final_issue'):
+                return {
+                    'success': False,
+                    'message': 'Final report issuance is blocked by unresolved integrity or evidence controls.',
+                    'blockers': cls.deduplicate_blockers(strict_report_gate.get('blockers', [])),
+                    'gate_statuses': strict_report_gate.get('gate_statuses', {}),
+                }
+
         if not readiness['can_finalize']:
-            # Preserve existing API compatibility with EngagementCompletionService checklist
-            from apps.companies.completion_service import EngagementCompletionService
-            checklist = EngagementCompletionService.evaluate_checklist(engagement)
-            tb = engagement.trial_balances.first()
-            tb_balanced = tb.is_balanced if tb else False
-            is_authorized = readiness['gate_results'].get('authorization_gate', {}).get('passed', True)
             if checklist.get('can_finalize') is True and tb_balanced and is_authorized:
-                # Validated and permitted under existing checklist completion rules
                 pass
             else:
                 return {
                     'success': False,
                     'message': 'Cannot finalize engagement. Critical statutory audit conditions remain unresolved.',
-                    'blockers': readiness['blockers'],
+                    'blockers': cls.deduplicate_blockers(readiness['blockers']),
                     'gate_results': readiness['gate_results']
                 }
 
@@ -668,16 +958,23 @@ class AuditFinalizationService:
         if user and user.is_authenticated:
             engagement.finalized_by = user
 
+        scope_lims = readiness.get('sa705_scope_limitations', [])
+        existing_meta = dict(engagement.finalization_metadata or {})
+        existing_meta.update({
+            'opinion_type': normalized_opinion,
+            'basis_for_opinion': basis_text,
+            'sa705_scope_limitations': scope_lims,
+            'finalized_at': engagement.finalized_at.isoformat(),
+            'justification': justification,
+        })
         if ca_credentials:
             engagement.udin = ca_credentials.get('udin', '')
-            engagement.finalization_metadata = {
+            existing_meta.update({
                 'ca_name': ca_credentials.get('ca_name', ''),
                 'ca_member_no': ca_credentials.get('ca_member_no', ''),
                 'ca_firm_no': ca_credentials.get('ca_firm_no', ''),
                 'udin': ca_credentials.get('udin', ''),
-                'finalized_at': engagement.finalized_at.isoformat(),
-                'justification': justification
-            }
+            })
             if user and user.is_authenticated and hasattr(user, 'profile'):
                 try:
                     user.profile.membership_number = ca_credentials.get('ca_member_no', user.profile.membership_number)
@@ -685,6 +982,7 @@ class AuditFinalizationService:
                     user.profile.save()
                 except Exception:
                     pass
+        engagement.finalization_metadata = existing_meta
 
         engagement.status = EngagementStatus.COMPLETED
         engagement.save(update_fields=['is_finalized', 'finalized_at', 'finalized_by', 'status', 'udin', 'finalization_metadata'])

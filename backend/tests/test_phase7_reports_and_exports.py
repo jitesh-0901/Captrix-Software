@@ -121,4 +121,7 @@ class TestPhase7ReportsAndExports:
         assert "Audit Exceptions" in sheet_names
         assert "Workpapers Index" in sheet_names
         assert "Audit Opinion & Governance" in sheet_names
-        assert len(sheet_names) in [9, 11]
+        assert "Cash Flow Statement" in sheet_names
+        assert "Adjusted Trial Balance" in sheet_names
+        assert "Tax & Notes Disclosures" in sheet_names
+        assert len(sheet_names) in [9, 11, 14]

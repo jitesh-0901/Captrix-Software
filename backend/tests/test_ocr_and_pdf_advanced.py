@@ -1,4 +1,5 @@
 import os
+import tempfile
 import pytest
 from decimal import Decimal
 from PIL import Image
@@ -12,16 +13,21 @@ def test_original_values_no_floating_point():
     assert total == Decimal("175451.00")
     assert str(total) == "175451.00"
 
-def test_image_parser_loads_and_preprocesses(tmp_path):
+def test_image_parser_loads_and_preprocesses():
     # Test image parser on actual PNG/JPEG image
-    img_path = str(tmp_path / "sample_voucher.png")
-    img = Image.new('RGB', (400, 200), color='white')
-    img.save(img_path)
+    with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as temp_file:
+        img_path = temp_file.name
+    try:
+        img = Image.new('RGB', (400, 200), color='white')
+        img.save(img_path)
 
-    result = DocumentParserService.parse_file(img_path, "sample_voucher.png")
-    assert result['doc_type'] in ['BANK_STATEMENT', 'GENERAL_LEDGER']
-    assert 'records' in result
-    assert isinstance(result['records'], list)
+        result = DocumentParserService.parse_file(img_path, "sample_voucher.png")
+        assert result['doc_type'] in ['BANK_STATEMENT', 'GENERAL_LEDGER']
+        assert 'records' in result
+        assert isinstance(result['records'], list)
+    finally:
+        if os.path.exists(img_path):
+            os.remove(img_path)
 
 def test_zero_fake_data_preservation():
     # Ensure raw strings are never modified or injected with fake values

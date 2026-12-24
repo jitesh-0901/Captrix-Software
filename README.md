@@ -1,11 +1,11 @@
-# Captrix AI — Automated Accounting Verification & CA Audit Intelligence Platform
+# Captrix — Automated Accounting Verification & CA Audit Platform
 
-**Captrix AI** is an advanced, India-focused Automated Accounting Verification, CA Audit & Financial Intelligence Platform built from scratch for Chartered Accountants (CAs), statutory auditors, and corporate finance teams.
+**Captrix** is an India-focused accounting verification and audit-workpaper platform for Chartered Accountants (CAs), statutory auditors, and finance teams. The current supported statutory scope is India (IN) with INR; other jurisdictions are blocked. The application does not integrate a generative AI or LLM service. Document extraction uses deterministic parsers and configured OCR components.
 
 It automates the complete routine audit lifecycle:
 $$\text{Single ZIP Ingestion} \longrightarrow \text{Security Validation} \longrightarrow \text{Extraction} \longrightarrow \text{Classification} \longrightarrow \text{Accounting & Tax Analytics} \longrightarrow \text{Exceptions} \longrightarrow \text{SA 230 Workpapers} \longrightarrow \text{SA 220 Review} \longrightarrow \text{Audit Dossier (.ZIP)}$$
 
-The platform guarantees **100% deterministic mathematical calculations**, **fail-closed processing**, **zero synthetic plug figures**, **immutable source-of-truth preservation** (via SHA-256 cryptographic hashing), and strict alignment with the **Companies Act 2013**, **Schedule III**, **CARO 2020**, and the **Income Tax Act 1961** (Form 3CD).
+The software includes decimal-based accounting calculations, fail-closed checks for selected unsupported or inconsistent inputs, and SHA-256 evidence hashes. These controls do not guarantee a correct audit conclusion or establish current legal compliance. Outputs are drafts and require source-evidence review and approval by a qualified professional. See [production readiness audit](docs/PRODUCTION_READINESS_AUDIT.md) and [India rule validation register](docs/INDIA_RULE_VALIDATION_REGISTER.md).
 
 ---
 
@@ -15,7 +15,7 @@ The platform guarantees **100% deterministic mathematical calculations**, **fail
    - The routine auditor interface supports uploading company financial records (`.csv`, `.xlsx`, `.xls`, `.pdf`, `.png`, `.jpg`) **file-by-file individually** or bundled in **a single consolidated .ZIP archive**.
    - Built-in zip bomb protection (200MB limit, 100 files max), path traversal rejection (`..`), and encrypted archive rejection.
    - Every uploaded document is cryptographically verified and tracked with SHA-256 hashing.
-2. **Audit Evidence Completeness Matrix (SA 705 Compliance)**:
+2. **Audit Evidence Completeness Prompts (informed by audit standards)**:
    - Interactive pre-flight and live-run audit evidence completeness tracking.
    - Pinpoints any missing client documents (Bank Statements, GSTR-2B, FAR, Debtors/Creditors subledgers) and explains the exact audit procedure blocked (e.g. BRS unverified, GST Rule 36(4) unverified) without inventing missing balances.
 3. **Zero Synthetic Figures & Plugs**:
@@ -52,7 +52,7 @@ The platform guarantees **100% deterministic mathematical calculations**, **fail
 ## 3. Technology Stack
 
 - **Frontend**: React 19, TypeScript with strict typing, Vite, Tailwind CSS v4, Lucide React icons, Recharts, React Router v7.
-- **Backend**: Python 3.12, Django 5.1, Django REST Framework 3.15, SQLite in WAL mode with foreign keys enabled, `openpyxl`, `pdfplumber`, `pandas`, `reportlab`.
+- **Backend**: Python 3.12, Django 5.1, Django REST Framework 3.15, SQLite for development/tests, PostgreSQL required in production, `openpyxl`, `pdfplumber`, `pandas`, `reportlab`.
 - **Theme**: Restored Dark Navy Sidebar (`#0a0f1d`) and Light Theme Workspace (`bg-slate-50/70`, `bg-white`, `border-slate-200`, `text-slate-900`).
 - **Health Check API**: Unauthenticated `GET /api/health/` and `GET /api/core/health/` returning HTTP 200 OK.
 
@@ -80,7 +80,7 @@ start.bat
 This automatically launches:
 - **Django Backend**: `http://127.0.0.1:8000/`
 - **React Frontend**: `http://localhost:3000/`
-- Opens your browser to the Captrix AI Dashboard.
+- Opens your browser to the Captrix Dashboard.
 
 ---
 
@@ -90,7 +90,7 @@ This automatically launches:
 ```cmd
 backend\.venv\Scripts\python -m pytest backend/tests
 ```
-**Result**: **78 passed**, 0 failed, 0 skipped in ~116s.
+**Latest result**: **197 passed**, 0 failed, 0 skipped with native Docling disabled on Windows. See [current test and release status](docs/TEST_AND_RELEASE_REPORT.md) for exact scope and limitations.
 - `test_single_zip_ingestion.py`: Valid ZIP upload, corrupted zip rejection, path traversal rejection, encrypted zip rejection, unsupported files rejection.
 - `test_health_check.py`: Health endpoints `/api/health/` and `/api/core/health/`.
 - `test_enterprise_tiering_and_review_queue.py`: SA 220 separation-of-duties review queue, 4-tier business matrix, multi-branch hierarchies.
@@ -114,7 +114,7 @@ npm test -- --run
 cd frontend
 npm run build
 ```
-**Result**: Built in ~2.1s with zero TypeScript or packaging errors.
+**Latest result**: TypeScript/Vite production build passed. The current bundle-size warning and other release limitations are recorded in the [test and release status](docs/TEST_AND_RELEASE_REPORT.md).
 
 ---
 
@@ -122,7 +122,7 @@ npm run build
 
 > [!IMPORTANT]
 > **Chartered Accountant Sign-Off Requirement**:
-> Captrix AI assists Chartered Accountants and auditors by automating data extraction, calculations, and preliminary working papers.
+> Captrix assists Chartered Accountants and auditors by automating data extraction, calculations, and preliminary working papers.
 > Under ICAI guidelines and Indian statutory law, software cannot provide statutory sign-off or replace human professional judgment.
 > A qualified Chartered Accountant must review all workpapers, investigate flagged exceptions, apply professional skepticism, and physically or cryptographically sign the statutory audit report with their ICAI Membership Number, Firm Registration Number (FRN), and Unique Document Identification Number (UDIN).
 

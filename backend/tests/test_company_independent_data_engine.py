@@ -255,16 +255,16 @@ class TestCompanyIndependentDataEngine:
         unadj = comp_stmts['unadjusted']
         adj = comp_stmts['proposed_adjusted']
 
-        # Unadjusted: Expenses 10M, Net Profit (PAT) 3.75M, PPE 30M, Total Assets 50M
+        # Unadjusted: Revenue 15M, Expenses 10M, PBT/PAT 5M (no tax account supplied), PPE 30M, Total Assets 50M
         assert Decimal(unadj['total_expenses']) == Decimal('10000000.00')
-        assert Decimal(unadj['pbt']) == Decimal('3750000.00')
+        assert Decimal(unadj['pbt']) == Decimal('5000000.00')
         assert Decimal(unadj['ppe_carrying_amount']) == Decimal('30000000.00')
         assert Decimal(unadj['total_assets']) == Decimal('50000000.00')
         assert unadj['is_balanced'] is True
 
-        # Proposed-Adjusted: Expenses 13M, Net Profit (PAT post 3M AJE) 750k, PPE 27M, Total Assets 47M
+        # Proposed-Adjusted: Expenses 13M, PBT/PAT post 3M AJE 2M, PPE 27M, Total Assets 47M
         assert Decimal(adj['total_expenses']) == Decimal('13000000.00')
-        assert Decimal(adj['pbt']) == Decimal('750000.00')
+        assert Decimal(adj['pbt']) == Decimal('2000000.00')
         assert Decimal(adj['ppe_carrying_amount']) == Decimal('27000000.00')
         assert Decimal(adj['total_assets']) == Decimal('47000000.00')
         # Crucial: Proposed adjusted statement must be in 100% double-entry equilibrium!

@@ -1,4 +1,5 @@
 import re
+from collections import defaultdict
 from decimal import Decimal
 from datetime import datetime, date
 from typing import List, Dict, Any, Optional
@@ -11,6 +12,29 @@ from apps.accounting.models import (
     Transaction, LedgerAccount, ChartOfAccounts,
     ScheduleIIIGroup, TrialBalanceSnapshot, AccountType
 )
+from apps.ingestion.parsers import parse_indian_amount
+
+
+def _load_register_records(engagement, doc_type: str) -> List[Dict]:
+    """Load extracted rows for an uploaded register Document when none were passed in-memory."""
+    from apps.ingestion.models import Document
+    docs = Document.objects.filter(engagement=engagement, document_type=doc_type)
+    rows: List[Dict] = []
+    for d in docs:
+        for rec in d.extracted_records.all():
+            merged = {**(rec.raw_data or {}), **(rec.normalized_data or {})}
+            rows.append(merged)
+    return rows
+
+
+def _extract_register_amount(row_dict: Dict, candidate_keys: tuple) -> Decimal:
+    """Safely extract the first parseable amount from a register row dictionary."""
+    for k in candidate_keys:
+        if k in row_dict and row_dict[k] not in (None, ''):
+            val = parse_indian_amount(row_dict[k])
+            if val is not None:
+                return val
+    return Decimal('0.00')
 
 class BankReconciliationEngine:
     @staticmethod
@@ -104,20 +128,25 @@ class BankReconciliationEngine:
             ))
         created_bank_items = ReconciliationItem.objects.bulk_create(created_bank_items)
 
-        # 2. Stage 1: Exact Match (Amount + Ref)
+        # 2. Stage 1: Exact Match (Amount + Ref) via amount/direction index
+        bank_exact_index = defaultdict(list)
+        for b in created_bank_items:
+            amt_key = b.amount.quantize(Decimal('0.01'))
+            bank_exact_index[(amt_key, b.credit_amount > 0)].append(b)
+
         for cb in created_cb_items:
             if cb.id in matched_cashbook_ids:
                 continue
-            for b in created_bank_items:
+            ref_clean_cb = ''.join(c for c in cb.reference_number if c.isalnum()).lower()
+            if not ref_clean_cb:
+                continue
+            amt_key = cb.amount.quantize(Decimal('0.01'))
+            candidates = bank_exact_index.get((amt_key, cb.debit_amount > 0), [])
+            for b in candidates:
                 if b.id in matched_bank_ids:
                     continue
-                type_matches = (cb.debit_amount > 0 and b.credit_amount > 0) or (cb.credit_amount > 0 and b.debit_amount > 0)
-                amount_matches = abs(cb.amount - b.amount) < Decimal('0.01')
-                ref_clean_cb = ''.join(c for c in cb.reference_number if c.isalnum()).lower()
                 ref_clean_b = ''.join(c for c in b.reference_number if c.isalnum()).lower()
-                ref_matches = bool(ref_clean_cb and ref_clean_b and (ref_clean_cb in ref_clean_b or ref_clean_b in ref_clean_cb))
-
-                if type_matches and amount_matches and ref_matches:
+                if ref_clean_b and (ref_clean_cb in ref_clean_b or ref_clean_b in ref_clean_cb):
                     cb.is_matched = True
                     cb.matched_with_id = b.id
                     cb.match_type = MatchType.EXACT
@@ -273,7 +302,12 @@ class BankReconciliationEngine:
                         valid_timing_count += 1
                         valid_timing_amount += cb.amount
                     cheques_deposited_not_cleared += cb.amount
-            cb.save()
+        if created_cb_items:
+            ReconciliationItem.objects.bulk_update(
+                created_cb_items,
+                ['is_matched', 'matched_with_id', 'match_type', 'timing_category', 'match_notes', 'is_approved'],
+                batch_size=500,
+            )
 
         for b in created_bank_items:
             if not b.is_matched and b.timing_category != 'AMBIGUOUS_SUGGESTION':
@@ -285,7 +319,12 @@ class BankReconciliationEngine:
                     b.timing_category = 'DIRECT_CREDIT_INTEREST_DIVIDEND'
                     b.match_notes = "Direct credit/interest appearing in bank statement but unrecorded in cashbook. Requires adjusting journal entry."
                     direct_credits_by_bank += b.amount
-            b.save()
+        if created_bank_items:
+            ReconciliationItem.objects.bulk_update(
+                created_bank_items,
+                ['is_matched', 'matched_with_id', 'match_type', 'timing_category', 'match_notes', 'is_approved'],
+                batch_size=500,
+            )
 
         # 7. Calculate Reconciled Statement Balance Formula:
         # Reconciled = Starting Cashbook + Cheques Issued Not Presented - Cheques Deposited Not Cleared + Direct Credits - Direct Debits
@@ -401,6 +440,54 @@ class GstItcReconciliationEngine:
         3. Identifies taxable value differences, tax differences, and missing invoices in either source
         4. Fails closed (status = REVIEW_REQUIRED) if any discrepancy or missing invoice exists.
         """
+        def _clean_str(val):
+            return str(val or '').strip().upper()
+
+        def _norm_inv(val):
+            return re.sub(r'[^A-Z0-9]', '', _clean_str(val)).lstrip('0')
+
+        def _parse_dec(val):
+            if val is None or str(val).strip() == '':
+                return None
+            clean = str(val).replace(',', '').replace('₹', '').replace(' ', '').strip()
+            try:
+                parsed = Decimal(clean)
+                return parsed if parsed.is_finite() else None
+            except Exception:
+                return None
+
+        def _parse_item_date(val):
+            if isinstance(val, date):
+                return val
+            if isinstance(val, datetime):
+                return val.date()
+            if not val:
+                return as_of_date if isinstance(as_of_date, date) else None
+            v_str = str(val).strip().split()[0]
+            for fmt in ('%Y-%m-%d', '%d/%m/%Y', '%d-%m-%Y', '%d.%m.%Y'):
+                try:
+                    return datetime.strptime(v_str, fmt).date()
+                except ValueError:
+                    pass
+            return as_of_date if isinstance(as_of_date, date) else None
+
+        def _source_ref(item, source_type, idx):
+            return str(item.get('source_ref') or item.get('_source_reference') or item.get('source_location') or f'{source_type}:row:{idx + 1}')[:100]
+
+        # Reject incomplete/unparseable source rows before replacing any prior run.
+        for source_type, items in (('PURCHASE_REGISTER', purchase_items), ('GSTR_2B', gstr2b_items)):
+            for idx, item in enumerate(items):
+                raw_inv = item.get('invoice_no', item.get('invoice_number', item.get('Invoice No', item.get('Invoice_No', ''))))
+                raw_date = item.get('date') or item.get('Date') or item.get('invoice_date') or item.get('Invoice_Date')
+                raw_taxable = item.get('taxable_value', item.get('taxable_amount', item.get('Taxable Value', item.get('Taxable_Value'))))
+                raw_tax = item.get('itc_amount', item.get('tax_amount', item.get('gst_amount', item.get('Tax Amount', item.get('GST_INR', item.get('gst_inr'))))))
+                if not _clean_str(raw_inv):
+                    raise ValueError(f'{source_type} {_source_ref(item, source_type, idx)} has no invoice number; invoice-level reconciliation is not possible.')
+                if raw_date and not _parse_item_date(raw_date):
+                    raise ValueError(f'{source_type} {_source_ref(item, source_type, idx)} has an invalid invoice date.')
+                if (raw_taxable not in (None, '') and _parse_dec(raw_taxable) is None) or _parse_dec(raw_tax) is None:
+                    raise ValueError(f'{source_type} {_source_ref(item, source_type, idx)} has an invalid or missing tax amount.')
+
         ReconciliationRun.objects.filter(engagement=engagement, recon_type=ReconciliationType.GST_ITC).delete()
         recon_run = ReconciliationRun.objects.create(
             engagement=engagement,
@@ -410,41 +497,16 @@ class GstItcReconciliationEngine:
             total_target_items=len(gstr2b_items)
         )
 
-        def _clean_str(val):
-            return str(val or '').strip().upper()
-
-        def _norm_inv(val):
-            return re.sub(r'[^A-Z0-9]', '', _clean_str(val)).lstrip('0')
-
-        def _parse_dec(val):
-            if val is None:
-                return Decimal('0.00')
-            clean = str(val).replace(',', '').replace('₹', '').replace(' ', '').strip()
-            try:
-                return Decimal(clean) if clean else Decimal('0.00')
-            except Exception:
-                return Decimal('0.00')
-
-        def _parse_item_date(val):
-            if isinstance(val, date):
-                return val
-            if isinstance(val, datetime):
-                return val.date()
-            if not val:
-                return as_of_date if isinstance(as_of_date, date) else date(2025, 3, 31)
-            v_str = str(val).strip().split()[0]
-            for fmt in ('%Y-%m-%d', '%d/%m/%Y', '%d-%m-%Y', '%d.%m.%Y'):
-                try:
-                    return datetime.strptime(v_str, fmt).date()
-                except ValueError:
-                    pass
-            return as_of_date if isinstance(as_of_date, date) else date(2025, 3, 31)
-
         matched_count = 0
         mismatch_tax_count = 0
         mismatch_taxable_count = 0
         missing_in_2b_count = 0
         missing_in_books_count = 0
+        ambiguous_invoice_count = 0
+        ambiguous_target_count = 0
+        unmatchable_count = 0
+        unmatchable_target_count = 0
+        invoice_date_mismatch_count = 0
 
         total_taxable_books = Decimal('0.00')
         total_taxable_2b = Decimal('0.00')
@@ -452,18 +514,23 @@ class GstItcReconciliationEngine:
         total_itc_2b = Decimal('0.00')
 
         # Index GSTR-2B items by (norm_gstin, norm_inv) and fallback by norm_inv
-        gstr2b_dict = {}
-        gstr2b_by_inv = {}
+        gstr2b_dict = defaultdict(list)
         matched_2b_keys = set()
+        incomplete_source_rows = []
 
         for idx, item in enumerate(gstr2b_items):
             gstin = _clean_str(item.get('gstin', item.get('supplier_gstin', item.get('Supplier_GSTIN', item.get('GSTIN', '')))))
             raw_inv = _clean_str(item.get('invoice_no', item.get('invoice_number', item.get('Invoice No', item.get('Invoice_No', '')))))
             norm_inv = _norm_inv(raw_inv)
 
-            taxable_val = _parse_dec(item.get('taxable_value', item.get('taxable_amount', item.get('Taxable Value', item.get('Taxable_Value', 0)))))
-            itc_val = _parse_dec(item.get('itc_amount', item.get('tax_amount', item.get('gst_amount', item.get('Tax Amount', item.get('GST_INR', item.get('gst_inr', 0)))))))
+            taxable_val = _parse_dec(item.get('taxable_value', item.get('taxable_amount', item.get('Taxable Value', item.get('Taxable_Value')))))
+            itc_val = _parse_dec(item.get('itc_amount', item.get('tax_amount', item.get('gst_amount', item.get('Tax Amount', item.get('GST_INR', item.get('gst_inr')))))))
 
+            date_value = item.get('date') or item.get('Date') or item.get('invoice_date') or item.get('Invoice_Date')
+            source_incomplete = not date_value or taxable_val is None or not gstin
+            if source_incomplete:
+                incomplete_source_rows.append(_source_ref(item, 'GSTR_2B', idx))
+            taxable_val = taxable_val if taxable_val is not None else Decimal('0.00')
             total_taxable_2b += taxable_val
             total_itc_2b += itc_val
 
@@ -476,12 +543,11 @@ class GstItcReconciliationEngine:
                 'taxable_value': taxable_val,
                 'itc_amount': itc_val,
                 'date': _parse_item_date(item.get('date') or item.get('Date') or item.get('invoice_date') or item.get('Invoice_Date')),
-                'vendor_name': item.get('vendor_name', item.get('trade_name', item.get('legal_name', '')))
+                'vendor_name': item.get('vendor_name', item.get('trade_name', item.get('legal_name', ''))),
+                'source_incomplete': source_incomplete,
             }
             if gstin and norm_inv:
-                gstr2b_dict[(gstin, norm_inv)] = item_record
-            if norm_inv:
-                gstr2b_by_inv[norm_inv] = item_record
+                gstr2b_dict[(gstin, norm_inv)].append(item_record)
 
         # Reconcile Purchase Register items
         created_recon_items = []
@@ -490,34 +556,60 @@ class GstItcReconciliationEngine:
             raw_inv = _clean_str(p.get('invoice_no', p.get('invoice_number', p.get('Invoice No', p.get('Invoice_No', '')))))
             norm_inv = _norm_inv(raw_inv)
 
-            taxable_in_books = _parse_dec(p.get('taxable_value', p.get('taxable_amount', p.get('Taxable Value', p.get('Taxable_Value', 0)))))
-            tax_in_books = _parse_dec(p.get('itc_amount', p.get('tax_amount', p.get('gst_amount', p.get('Tax Amount', p.get('GST_INR', p.get('gst_inr', 0)))))))
+            taxable_in_books = _parse_dec(p.get('taxable_value', p.get('taxable_amount', p.get('Taxable Value', p.get('Taxable_Value')))))
+            tax_in_books = _parse_dec(p.get('itc_amount', p.get('tax_amount', p.get('gst_amount', p.get('Tax Amount', p.get('GST_INR', p.get('gst_inr')))))))
 
+            p_date_value = p.get('date') or p.get('Date') or p.get('invoice_date') or p.get('Invoice_Date')
+            p_incomplete = not p_date_value or taxable_in_books is None or not gstin
+            if p_incomplete:
+                incomplete_source_rows.append(_source_ref(p, 'PURCHASE_REGISTER', len(created_recon_items)))
+            taxable_in_books = taxable_in_books if taxable_in_books is not None else Decimal('0.00')
             total_taxable_books += taxable_in_books
             total_itc_books += tax_in_books
 
             matched_2b_item = None
             matched_key = None
 
-            if gstin and norm_inv and (gstin, norm_inv) in gstr2b_dict:
+            if gstin and norm_inv and len(gstr2b_dict.get((gstin, norm_inv), [])) == 1:
                 matched_key = (gstin, norm_inv)
-                matched_2b_item = gstr2b_dict[matched_key]
-            elif norm_inv and norm_inv in gstr2b_by_inv:
-                matched_key = norm_inv
-                matched_2b_item = gstr2b_by_inv[matched_key]
+                matched_2b_item = gstr2b_dict[matched_key][0]
 
             if matched_2b_item:
                 matched_2b_keys.add(matched_2b_item['idx'])
+                if p_incomplete or matched_2b_item['source_incomplete']:
+                    matched_count += 1  # Invoice keys correspond; financial comparison remains unverified.
+                    mismatch_taxable_count += 1
+                    created_recon_items.append(ReconciliationItem(
+                        reconciliation_run=recon_run,
+                        source_type='PURCHASE_REGISTER',
+                        item_date=_parse_item_date(p_date_value),
+                        reference_number=raw_inv,
+                        party_name=p.get('vendor_name', ''),
+                        amount=tax_in_books,
+                        timing_category='INCOMPLETE_SOURCE_DATA',
+                        is_matched=False,
+                        is_approved=False,
+                        match_notes='Invoice key paired, but date, supplier GSTIN, or taxable value is missing; amounts and invoice-period match remain unverified.',
+                        raw_source_ref=_source_ref(p, 'PURCHASE_REGISTER', len(created_recon_items)),
+                    ))
+                    continue
                 taxable_diff = abs(taxable_in_books - matched_2b_item['taxable_value'])
                 tax_diff = abs(tax_in_books - matched_2b_item['itc_amount'])
+                purchase_date = _parse_item_date(p_date_value)
+                date_mismatch = purchase_date != matched_2b_item['date']
+                if date_mismatch:
+                    invoice_date_mismatch_count += 1
 
                 has_taxable_mismatch = (taxable_diff >= Decimal('1.00'))
                 has_tax_mismatch = (tax_diff >= Decimal('1.00'))
 
-                if not has_taxable_mismatch and not has_tax_mismatch:
+                if not has_taxable_mismatch and not has_tax_mismatch and not date_mismatch:
                     status_cat = 'EXACT_MATCH'
                     matched_count += 1
                     notes = f"Exact match with GSTR-2B invoice {matched_2b_item['invoice_no']} (Taxable ₹{taxable_in_books:,.2f}, Tax ₹{tax_in_books:,.2f})"
+                elif date_mismatch and not has_taxable_mismatch and not has_tax_mismatch:
+                    status_cat = 'INVOICE_DATE_MISMATCH'
+                    notes = f"Invoice date differs: purchase register {purchase_date}; GSTR-2B {matched_2b_item['date']}. Auditor review required."
                 elif has_taxable_mismatch and has_tax_mismatch:
                     status_cat = 'TAXABLE_AND_TAX_MISMATCH'
                     mismatch_taxable_count += 1
@@ -543,10 +635,20 @@ class GstItcReconciliationEngine:
                     is_matched=(status_cat == 'EXACT_MATCH'),
                     is_approved=(status_cat == 'EXACT_MATCH'),
                     match_notes=notes
+                    ,raw_source_ref=_source_ref(p, 'PURCHASE_REGISTER', len(created_recon_items))
                 ))
             else:
-                status_cat = 'MISSING_IN_GSTR_2B'
-                missing_in_2b_count += 1
+                duplicate_candidates = gstr2b_dict.get((gstin, norm_inv), []) if gstin and norm_inv else []
+                ambiguous = len(duplicate_candidates) > 1
+                if ambiguous:
+                    status_cat = 'AMBIGUOUS_GSTR_2B_MATCH'
+                    ambiguous_invoice_count += 1
+                elif not gstin:
+                    status_cat = 'MISSING_SUPPLIER_GSTIN'
+                    unmatchable_count += 1
+                else:
+                    status_cat = 'MISSING_IN_GSTR_2B'
+                    missing_in_2b_count += 1
                 created_recon_items.append(ReconciliationItem(
                     reconciliation_run=recon_run,
                     source_type='PURCHASE_REGISTER',
@@ -557,16 +659,27 @@ class GstItcReconciliationEngine:
                     timing_category=status_cat,
                     is_matched=False,
                     is_approved=False,
-                    match_notes=f"Invoice missing from GSTR-2B; ITC of ₹{tax_in_books:,.2f} restricted under CGST Sec 16(2)(aa) & Rule 36(4)"
+                    match_notes=(f"Multiple GSTR-2B rows share supplier GSTIN and invoice key; resolve duplicate ambiguity before reconciliation." if ambiguous else ("Supplier GSTIN is missing; no safe invoice match is possible." if not gstin else f"Invoice missing from GSTR-2B; ITC of ₹{tax_in_books:,.2f} is not matched and requires auditor review."))
+                    ,raw_source_ref=_source_ref(p, 'PURCHASE_REGISTER', len(created_recon_items))
                 ))
 
         # Check for unbooked GSTR-2B invoices (appearing in 2B but missing from Purchase Register)
         for idx, item in enumerate(gstr2b_items):
             if idx not in matched_2b_keys:
-                raw_inv = _clean_str(item.get('invoice_no', item.get('invoice_number', item.get('Invoice No', ''))))
-                itc_val = _parse_dec(item.get('itc_amount', item.get('tax_amount', item.get('gst_amount', item.get('Tax Amount', 0)))))
-                taxable_val = _parse_dec(item.get('taxable_value', item.get('taxable_amount', item.get('Taxable Value', 0))))
-                missing_in_books_count += 1
+                raw_inv = _clean_str(item.get('invoice_no', item.get('invoice_number', item.get('Invoice No', item.get('Invoice_No', '')))))
+                gstin = _clean_str(item.get('gstin', item.get('supplier_gstin', item.get('Supplier_GSTIN', item.get('GSTIN', '')))))
+                itc_val = _parse_dec(item.get('itc_amount', item.get('tax_amount', item.get('gst_amount', item.get('Tax Amount'))))) or Decimal('0.00')
+                taxable_val = _parse_dec(item.get('taxable_value', item.get('taxable_amount', item.get('Taxable Value')))) or Decimal('0.00')
+                duplicate_target = bool(gstin and _norm_inv(raw_inv) and len(gstr2b_dict.get((gstin, _norm_inv(raw_inv)), [])) > 1)
+                if duplicate_target:
+                    status_cat = 'DUPLICATE_GSTR_2B_KEY'
+                    ambiguous_target_count += 1
+                elif not gstin:
+                    status_cat = 'MISSING_SUPPLIER_GSTIN'
+                    unmatchable_target_count += 1
+                else:
+                    status_cat = 'MISSING_IN_PURCHASE_REGISTER'
+                    missing_in_books_count += 1
 
                 created_recon_items.append(ReconciliationItem(
                     reconciliation_run=recon_run,
@@ -575,10 +688,14 @@ class GstItcReconciliationEngine:
                     reference_number=raw_inv,
                     party_name=item.get('vendor_name', item.get('supplier_name', '')),
                     amount=itc_val,
-                    timing_category='MISSING_IN_PURCHASE_REGISTER',
+                    timing_category=status_cat,
                     is_matched=False,
                     is_approved=False,
-                    match_notes=f"Appears in GSTR-2B but missing from purchase register (Taxable ₹{taxable_val:,.2f}, Tax ₹{itc_val:,.2f})"
+                    match_notes=(
+                        f"Duplicate supplier GSTIN/invoice key occurs {len(gstr2b_dict.get((gstin, _norm_inv(raw_inv)), []))} times in GSTR-2B; resolve source duplication."
+                        if duplicate_target else ("Supplier GSTIN is missing; no safe match is possible." if not gstin else f"Appears in GSTR-2B but has no purchase-register match (Taxable ₹{taxable_val:,.2f}, Tax ₹{itc_val:,.2f}).")
+                    )
+                    ,raw_source_ref=_source_ref(item, 'GSTR_2B', idx)
                 ))
 
         if created_recon_items:
@@ -586,7 +703,7 @@ class GstItcReconciliationEngine:
 
         taxable_variance = abs(total_taxable_books - total_taxable_2b)
         itc_variance = abs(total_itc_books - total_itc_2b)
-        total_exceptions = mismatch_tax_count + mismatch_taxable_count + missing_in_2b_count + missing_in_books_count
+        total_exceptions = mismatch_tax_count + mismatch_taxable_count + missing_in_2b_count + missing_in_books_count + ambiguous_invoice_count + ambiguous_target_count + unmatchable_count + unmatchable_target_count + invoice_date_mismatch_count
 
         has_data = len(purchase_items) > 0 or len(gstr2b_items) > 0
         is_balanced = (has_data and total_exceptions == 0 and itc_variance < Decimal('1.00') and taxable_variance < Decimal('1.00'))
@@ -608,7 +725,14 @@ class GstItcReconciliationEngine:
             'mismatched_taxable_invoices': mismatch_taxable_count,
             'missing_in_gstr_2b_invoices': missing_in_2b_count,
             'missing_in_purchase_register_invoices': missing_in_books_count,
+            'ambiguous_invoice_keys': ambiguous_invoice_count,
+            'duplicate_gstr2b_rows': ambiguous_target_count,
+            'unmatchable_missing_gstin_invoices': unmatchable_count,
+            'unmatchable_gstr2b_rows': unmatchable_target_count,
+            'invoice_date_mismatches': invoice_date_mismatch_count,
             'has_sufficient_data': has_data,
+            'incomplete_source_rows': incomplete_source_rows,
+            'has_complete_invoice_data': not incomplete_source_rows,
             'rule_36_4_risk': missing_in_2b_count > 0,
             'is_fully_reconciled': is_balanced,
             'review_required_reason': (
@@ -719,6 +843,9 @@ class CrossDocumentReconciliationEngine:
         as_of = engagement.financial_year.end_date
         ReconciliationRun.objects.filter(engagement=engagement, recon_type=ReconciliationType.SALES_VS_LEDGER).delete()
         if not sales_register_items:
+            sales_register_items = _load_register_records(engagement, 'SALES_REGISTER')
+
+        if not sales_register_items:
             return ReconciliationRun.objects.create(
                 engagement=engagement,
                 recon_type=ReconciliationType.SALES_VS_LEDGER,
@@ -727,7 +854,12 @@ class CrossDocumentReconciliationEngine:
                 summary_data={'message': 'Sales Register document not provided for this engagement.'}
             )
 
-        total_sales_register = sum((Decimal(str(item.get('invoice_value', item.get('taxable_value', 0)))) for item in sales_register_items), Decimal('0.00'))
+        sales_amt_keys = (
+            'Taxable Value', 'Taxable Value (INR)', 'taxable_value', 'Taxable_Value_INR', 'Taxable_Value',
+            'invoice_value', 'Invoice_Value', 'Invoice Total', 'Invoice_Total_INR',
+            'Total_Amount', 'total_amount', 'Amount', 'amount'
+        )
+        total_sales_register = sum((_extract_register_amount(item, sales_amt_keys) for item in sales_register_items), Decimal('0.00'))
 
         # Revenue in GL
         rev_ledgers = LedgerAccount.objects.filter(
@@ -763,6 +895,9 @@ class CrossDocumentReconciliationEngine:
         as_of = engagement.financial_year.end_date
         ReconciliationRun.objects.filter(engagement=engagement, recon_type=ReconciliationType.PURCHASE_VS_LEDGER).delete()
         if not purchase_register_items:
+            purchase_register_items = _load_register_records(engagement, 'PURCHASE_REGISTER')
+
+        if not purchase_register_items:
             return ReconciliationRun.objects.create(
                 engagement=engagement,
                 recon_type=ReconciliationType.PURCHASE_VS_LEDGER,
@@ -771,25 +906,43 @@ class CrossDocumentReconciliationEngine:
                 summary_data={'message': 'Purchase Register document not provided for this engagement.'}
             )
 
-        total_purchase_reg = sum((Decimal(str(item.get('total_amount', 0))) for item in purchase_register_items), Decimal('0.00'))
-        creditor_ledgers = LedgerAccount.objects.filter(
+        purchase_ledgers = LedgerAccount.objects.filter(
             company=engagement.company,
-            coa__schedule_iii_group=ScheduleIIIGroup.TRADE_PAYABLES
+            coa__schedule_iii_group=ScheduleIIIGroup.COST_OF_MATERIALS
         )
-        gl_creditors = sum((l.closing_balance for l in creditor_ledgers), Decimal('0.00'))
-        diff = abs(total_purchase_reg - gl_creditors)
+        if purchase_ledgers.exists():
+            purch_amt_keys = (
+                'Taxable Value', 'Taxable Value (INR)', 'taxable_value', 'Taxable_Value_INR', 'Taxable_Value',
+                'total_amount', 'Total_Amount', 'Invoice Total', 'Invoice_Total_INR', 'invoice_total_inr',
+                'Invoice_Value', 'invoice_value', 'Amount', 'amount'
+            )
+            total_purchase_reg = sum((_extract_register_amount(item, purch_amt_keys) for item in purchase_register_items), Decimal('0.00'))
+            target_ledgers = purchase_ledgers
+            gl_target_total = sum((l.closing_balance for l in target_ledgers), Decimal('0.00'))
+        else:
+            purch_amt_keys = (
+                'total_amount', 'Total_Amount', 'Invoice Total', 'Invoice_Total_INR', 'invoice_total_inr',
+                'Invoice_Value', 'invoice_value', 'Taxable Value', 'taxable_value', 'Taxable_Value_INR', 'Amount', 'amount'
+            )
+            total_purchase_reg = sum((_extract_register_amount(item, purch_amt_keys) for item in purchase_register_items), Decimal('0.00'))
+            target_ledgers = LedgerAccount.objects.filter(
+                company=engagement.company,
+                coa__schedule_iii_group=ScheduleIIIGroup.TRADE_PAYABLES
+            )
+            gl_target_total = sum((l.closing_balance for l in target_ledgers), Decimal('0.00'))
+        diff = abs(total_purchase_reg - gl_target_total)
 
         return ReconciliationRun.objects.create(
             engagement=engagement,
             recon_type=ReconciliationType.PURCHASE_VS_LEDGER,
             status=ReconciliationStatus.BALANCED if diff < Decimal('1.00') else ReconciliationStatus.VARIANCE_DETECTED,
             as_of_date=as_of,
-            balance_per_books=gl_creditors,
+            balance_per_books=gl_target_total,
             balance_per_statement=total_purchase_reg,
             unreconciled_difference=diff,
             total_source_items=len(purchase_register_items),
-            total_target_items=creditor_ledgers.count(),
-            summary_data={'purchase_register_total': str(total_purchase_reg), 'gl_payables': str(gl_creditors), 'variance': str(diff)}
+            total_target_items=target_ledgers.count(),
+            summary_data={'purchase_register_total': str(total_purchase_reg), 'gl_payables': str(gl_target_total), 'variance': str(diff)}
         )
 
     @staticmethod
@@ -820,17 +973,14 @@ class CrossDocumentReconciliationEngine:
             for a in (tb.accounts_snapshot or []):
                 if a.get('schedule_iii_group') == ScheduleIIIGroup.TRADE_RECEIVABLES:
                     ctrl_balance += Decimal(str(a.get('debit') or a.get('net_balance') or 0))
+        rec_ledgers = LedgerAccount.objects.filter(
+            company=engagement.company,
+            coa__schedule_iii_group=ScheduleIIIGroup.TRADE_RECEIVABLES
+        )
         if ctrl_balance == Decimal('0.00'):
-            rec_ledgers = LedgerAccount.objects.filter(
-                company=engagement.company,
-                coa__schedule_iii_group=ScheduleIIIGroup.TRADE_RECEIVABLES
-            )
-            ctrl_balance = sum((l.closing_balance for l in rec_ledgers), Decimal('0.00'))
-        else:
-            rec_ledgers = LedgerAccount.objects.filter(
-                company=engagement.company,
-                coa__schedule_iii_group=ScheduleIIIGroup.TRADE_RECEIVABLES
-            )
+            coded_rec = rec_ledgers.exclude(code='')
+            target_rec = coded_rec if coded_rec.exists() else rec_ledgers
+            ctrl_balance = sum((l.closing_balance for l in target_rec), Decimal('0.00'))
 
         diff = abs(total_subledger - ctrl_balance)
 
@@ -886,17 +1036,14 @@ class CrossDocumentReconciliationEngine:
             for a in (tb.accounts_snapshot or []):
                 if a.get('schedule_iii_group') == ScheduleIIIGroup.TRADE_PAYABLES:
                     ctrl_balance += Decimal(str(a.get('credit') or abs(Decimal(str(a.get('net_balance') or 0)))))
+        pay_ledgers = LedgerAccount.objects.filter(
+            company=engagement.company,
+            coa__schedule_iii_group=ScheduleIIIGroup.TRADE_PAYABLES
+        )
         if ctrl_balance == Decimal('0.00'):
-            pay_ledgers = LedgerAccount.objects.filter(
-                company=engagement.company,
-                coa__schedule_iii_group=ScheduleIIIGroup.TRADE_PAYABLES
-            )
-            ctrl_balance = sum((l.closing_balance for l in pay_ledgers), Decimal('0.00'))
-        else:
-            pay_ledgers = LedgerAccount.objects.filter(
-                company=engagement.company,
-                coa__schedule_iii_group=ScheduleIIIGroup.TRADE_PAYABLES
-            )
+            coded_pay = pay_ledgers.exclude(code='')
+            target_pay = coded_pay if coded_pay.exists() else pay_ledgers
+            ctrl_balance = sum((l.closing_balance for l in target_pay), Decimal('0.00'))
 
         diff = abs(total_subledger - ctrl_balance)
 
@@ -986,7 +1133,11 @@ class CrossDocumentReconciliationEngine:
                 'far_gross_block': str(far_gross_block),
                 'gl_ppe': str(gl_ppe),
                 'variance': str(diff),
-                'root_cause': 'General ledger PPE gross block exceeds FAR schedule cost by ₹55.94 Lakhs. Capital additions in books require asset register update.' if diff >= Decimal('1.00') else 'Fully reconciled.'
+                'root_cause': (
+                    f"General ledger PPE gross block (₹{gl_ppe:,.2f}) exceeds FAR schedule cost (₹{far_gross_block:,.2f}) by ₹{diff:,.2f}."
+                    if gl_ppe > far_gross_block
+                    else f"Fixed Asset Register cost (₹{far_gross_block:,.2f}) exceeds General Ledger PPE gross block (₹{gl_ppe:,.2f}) by ₹{diff:,.2f}; verify asset capitalization entries and PPE ledger mapping."
+                ) if diff >= Decimal('1.00') else 'Fully reconciled.'
             }
         )
 
@@ -1043,6 +1194,8 @@ class CrossDocumentReconciliationEngine:
         as_of = engagement.financial_year.end_date
         ReconciliationRun.objects.filter(engagement=engagement, recon_type=ReconciliationType.GSTR1_VS_BOOKS).delete()
         if not gstr1_items:
+            gstr1_items = _load_register_records(engagement, 'GSTR_1')
+        if not gstr1_items:
             return ReconciliationRun.objects.create(
                 engagement=engagement,
                 recon_type=ReconciliationType.GSTR1_VS_BOOKS,
@@ -1051,10 +1204,11 @@ class CrossDocumentReconciliationEngine:
                 summary_data={'message': 'GSTR-1 portal return data not provided for this engagement.'}
             )
 
-        total_taxable_gstr1 = sum((Decimal(str(i.get('taxable_value', 0))) for i in gstr1_items), Decimal('0.00'))
-        cgst_gstr1 = sum((Decimal(str(i.get('cgst', 0))) for i in gstr1_items), Decimal('0.00'))
-        sgst_gstr1 = sum((Decimal(str(i.get('sgst', 0))) for i in gstr1_items), Decimal('0.00'))
-        igst_gstr1 = sum((Decimal(str(i.get('igst', 0))) for i in gstr1_items), Decimal('0.00'))
+        gstr1_taxable_keys = ('Taxable Value', 'Taxable Value (INR)', 'taxable_value', 'Taxable_Value', 'Taxable_Value_INR')
+        total_taxable_gstr1 = sum((_extract_register_amount(i, gstr1_taxable_keys) for i in gstr1_items), Decimal('0.00'))
+        cgst_gstr1 = sum((_extract_register_amount(i, ('cgst', 'CGST', 'CGST_INR', 'Central Tax')) for i in gstr1_items), Decimal('0.00'))
+        sgst_gstr1 = sum((_extract_register_amount(i, ('sgst', 'SGST', 'SGST_INR', 'State/UT Tax')) for i in gstr1_items), Decimal('0.00'))
+        igst_gstr1 = sum((_extract_register_amount(i, ('igst', 'IGST', 'IGST_INR', 'Integrated Tax')) for i in gstr1_items), Decimal('0.00'))
         total_tax_gstr1 = cgst_gstr1 + sgst_gstr1 + igst_gstr1
 
         rev_ledgers = LedgerAccount.objects.filter(company=engagement.company, coa__schedule_iii_group=ScheduleIIIGroup.REVENUE_OPERATIONS)
@@ -1087,9 +1241,11 @@ class CrossDocumentReconciliationEngine:
 
     @staticmethod
     def reconcile_gstr3b_vs_books(engagement, gstr3b_items: Optional[List[Dict]] = None) -> ReconciliationRun:
-        """Cross-checks GSTR-3B monthly summary return (Table 3.1 & Table 4 ITC) against Books."""
+        """Cross-checks GSTR-3B monthly summary return (Table 3.1 & Table 4 ITC) against Books & GSTR-2B."""
         as_of = engagement.financial_year.end_date
         ReconciliationRun.objects.filter(engagement=engagement, recon_type=ReconciliationType.GSTR3B_VS_BOOKS).delete()
+        if gstr3b_items is None:
+            gstr3b_items = _load_register_records(engagement, 'GSTR_3B')
         if not gstr3b_items:
             return ReconciliationRun.objects.create(
                 engagement=engagement,
@@ -1099,15 +1255,34 @@ class CrossDocumentReconciliationEngine:
                 summary_data={'message': 'GSTR-3B summary return data not provided for this engagement.'}
             )
 
-        gstr3b_turnover = sum((Decimal(str(m.get('taxable_value', 0))) for m in gstr3b_items), Decimal('0.00'))
-        gstr3b_tax_paid = sum((Decimal(str(m.get('tax_paid', 0))) for m in gstr3b_items), Decimal('0.00'))
-        gstr3b_itc_claimed = sum((Decimal(str(m.get('itc_claimed', 0))) for m in gstr3b_items), Decimal('0.00'))
+        gstr3b_turnover = sum(
+            (_extract_register_amount(m, ('taxable_value', 'taxable_value_inr', 'Taxable_Value', 'Taxable Value', 'Outward_Taxable_Supplies', 'outward_supplies', 'turnover')) for m in gstr3b_items),
+            Decimal('0.00'),
+        )
+        gstr3b_tax_paid = sum(
+            (_extract_register_amount(m, ('tax_paid', 'tax_payable', 'Tax_Paid', 'Tax Paid', 'Output_Tax', 'output_tax', 'gst_paid')) for m in gstr3b_items),
+            Decimal('0.00'),
+        )
+        gstr3b_itc_claimed = sum(
+            (_extract_register_amount(m, ('itc_claimed', 'eligible_itc', 'ITC_Claimed', 'ITC Claimed', 'Table_4_ITC', 'itc')) for m in gstr3b_items),
+            Decimal('0.00'),
+        )
 
         rev_ledgers = LedgerAccount.objects.filter(company=engagement.company, coa__schedule_iii_group=ScheduleIIIGroup.REVENUE_OPERATIONS)
         gl_rev = sum((l.closing_balance for l in rev_ledgers), Decimal('0.00'))
         diff_turnover = abs(gstr3b_turnover - gl_rev)
 
-        is_matched = diff_turnover < Decimal('10.00')
+        gstr2b_rows = _load_register_records(engagement, 'GSTR_2B')
+        gstr2b_itc = sum(
+            (_extract_register_amount(g, ('gst_inr', 'GST_INR', 'total_tax', 'itc_amount', 'tax_amount', 'gst_amount')) for g in gstr2b_rows),
+            Decimal('0.00'),
+        ) if gstr2b_rows else Decimal('0.00')
+        itc_variance = abs(gstr3b_itc_claimed - gstr2b_itc) if (gstr2b_rows and gstr3b_itc_claimed > 0) else Decimal('0.00')
+
+        is_turnover_matched = diff_turnover < Decimal('10.00')
+        is_itc_matched = itc_variance < Decimal('10.00')
+        is_matched = is_turnover_matched and is_itc_matched
+        total_var = diff_turnover + itc_variance
 
         return ReconciliationRun.objects.create(
             engagement=engagement,
@@ -1116,23 +1291,37 @@ class CrossDocumentReconciliationEngine:
             as_of_date=as_of,
             balance_per_books=gl_rev,
             balance_per_statement=gstr3b_turnover,
-            unreconciled_difference=diff_turnover,
+            unreconciled_difference=total_var,
             total_source_items=len(gstr3b_items),
+            matched_count=len(gstr3b_items) if is_matched else 0,
+            unmatched_count=0 if is_matched else 1,
             summary_data={
+                'source_a_name': 'General Ledger Revenue / GSTR-2B ITC',
+                'source_b_name': 'GSTR-3B Monthly Summary Return',
                 'gstr3b_turnover': str(gstr3b_turnover),
                 'gl_revenue_operations': str(gl_rev),
                 'turnover_variance': str(diff_turnover),
                 'gstr3b_tax_paid': str(gstr3b_tax_paid),
                 'gstr3b_itc_claimed': str(gstr3b_itc_claimed),
-                'is_turnover_matched': is_matched
+                'gstr2b_eligible_itc': str(gstr2b_itc),
+                'itc_claim_vs_2b_variance': str(itc_variance),
+                'is_turnover_matched': is_turnover_matched,
+                'is_itc_matched': is_itc_matched,
+                'root_cause': (
+                    'GSTR-3B outward turnover and Table 4 ITC match GL books and GSTR-2B.'
+                    if is_matched else
+                    f'GSTR-3B variance detected: turnover diff ₹{diff_turnover:,.2f}, ITC vs GSTR-2B diff ₹{itc_variance:,.2f}.'
+                ),
             }
         )
 
     @staticmethod
     def reconcile_form_26as_tds(engagement, form26as_items: Optional[List[Dict]] = None) -> ReconciliationRun:
-        """Cross-checks Form 26AS / AIS TDS credits against TDS Receivable in general ledger."""
+        """Cross-checks Form 26AS / AIS TDS credits against TDS Receivable / Advance Tax in general ledger."""
         as_of = engagement.financial_year.end_date
         ReconciliationRun.objects.filter(engagement=engagement, recon_type=ReconciliationType.TDS_26AS).delete()
+        if form26as_items is None:
+            form26as_items = _load_register_records(engagement, 'TDS_26AS')
         if not form26as_items:
             return ReconciliationRun.objects.create(
                 engagement=engagement,
@@ -1142,13 +1331,20 @@ class CrossDocumentReconciliationEngine:
                 summary_data={'message': 'Form 26AS / AIS statement not provided for this engagement.'}
             )
 
-        tds_26as_total = sum((Decimal(str(i.get('tds_deposited', i.get('tax_deducted', 0)))) for i in form26as_items), Decimal('0.00'))
-        
-        # Look for TDS receivable or advance tax ledgers
+        tds_26as_total = sum(
+            (_extract_register_amount(i, ('tds_deposited', 'TDS Deposited', 'TDS_Deposited', 'tax_deducted', 'Tax Deducted', 'Tax_Deducted', 'tds_amount', 'TDS Amount', 'TDS_Amount', 'tds_credit', 'TDS_Credit_INR', 'Deposit (Credit)')) for i in form26as_items),
+            Decimal('0.00'),
+        )
+
         tds_ledgers = LedgerAccount.objects.filter(
             company=engagement.company,
             name__icontains='TDS'
         ).exclude(name__icontains='Payable')
+        if not tds_ledgers.exists():
+            tds_ledgers = LedgerAccount.objects.filter(
+                company=engagement.company,
+                name__icontains='Advance Tax'
+            )
         gl_tds = sum((l.closing_balance for l in tds_ledgers), Decimal('0.00'))
         diff = abs(tds_26as_total - gl_tds)
 
@@ -1164,11 +1360,20 @@ class CrossDocumentReconciliationEngine:
             unreconciled_difference=diff,
             total_source_items=len(form26as_items),
             total_target_items=tds_ledgers.count(),
+            matched_count=len(form26as_items) if is_matched else 0,
+            unmatched_count=0 if is_matched else 1,
             summary_data={
+                'source_a_name': 'General Ledger TDS Receivable / Credits',
+                'source_b_name': 'TRACES Form 26AS / AIS',
                 'form_26as_total_tds': str(tds_26as_total),
                 'gl_tds_receivable': str(gl_tds),
                 'variance': str(diff),
-                'is_matched': is_matched
+                'is_matched': is_matched,
+                'root_cause': (
+                    'Form 26AS TDS credits reconcile with General Ledger TDS Receivable.'
+                    if is_matched else
+                    f'Unreconciled Form 26AS vs Books TDS variance of ₹{diff:,.2f}; verify missing deductor challans or short-credit.'
+                ),
             }
         )
 

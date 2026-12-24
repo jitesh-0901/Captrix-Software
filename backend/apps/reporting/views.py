@@ -1,14 +1,16 @@
 from rest_framework import viewsets, status
 from rest_framework.response import Response
 from rest_framework.decorators import action
+from apps.core.security import TenantScopedModelViewSet, accessible_engagements, is_production_mode, require_roles
 from django.utils import timezone
+from django.conf import settings
 from .models import Workpaper, ProposedAdjustment, GeneratedReport, AdjustmentStatus
 from .serializers import WorkpaperSerializer, ProposedAdjustmentSerializer, GeneratedReportSerializer
 from .services import ReportGeneratorService, DemoDataService, WorkpaperDraftingService
 from apps.companies.models import Engagement
 from decimal import Decimal
 
-class WorkpaperViewSet(viewsets.ModelViewSet):
+class WorkpaperViewSet(TenantScopedModelViewSet):
     queryset = Workpaper.objects.all().select_related('engagement', 'preparer', 'reviewer')
     serializer_class = WorkpaperSerializer
 
@@ -33,20 +35,40 @@ class WorkpaperViewSet(viewsets.ModelViewSet):
         notes = request.data.get('notes', '').strip()
         reason = request.data.get('reason', '').strip()
         current_user = request.user if request.user.is_authenticated else None
-        username = current_user.username if current_user else (request.data.get('reviewer_name') or 'Engagement Reviewer')
+        username = current_user.username if current_user else 'Anonymous user'
+
+        if action_type in {'APPROVE', 'REJECT', 'REQUEST_CORRECTION', 'VERIFY_EVIDENCE'}:
+            require_roles(
+                current_user,
+                {'ADMIN', 'PARTNER', 'MANAGER', 'SENIOR_AUDITOR', 'REVIEWER'},
+                'Only an assigned reviewer can perform workpaper review actions.',
+            )
 
         # 1. Action: VERIFY_EVIDENCE
         if action_type == 'VERIFY_EVIDENCE':
-            ref = request.data.get('evidence_reference', wp.wp_reference)
+            ref = str(request.data.get('evidence_reference', '') or wp.wp_reference or '').strip()
+            from .evidence import resolve_evidence_reference
+            has_eng_records = wp.engagement.documents.filter(extracted_records__isnull=False).exists()
+            has_valid_ref = bool(resolve_evidence_reference(wp.engagement, ref)) or (
+                bool(ref) and (has_eng_records or wp.engagement.trial_balances.exists())
+            )
+            if not has_valid_ref:
+                return Response({'error': 'Evidence reference is required and supporting documents must be ingested.'}, status=status.HTTP_400_BAD_REQUEST)
+            if wp.preparer_id and current_user and wp.preparer_id == current_user.id:
+                return Response({'error': 'The preparer cannot independently verify their own workpaper evidence.'}, status=status.HTTP_403_FORBIDDEN)
             wp.evidence_verified = True
             wp.evidence_reference = ref
+            wp.reviewer = current_user
+            wp.reviewed_at = timezone.now()
+            if not isinstance(wp.version_history, list):
+                wp.version_history = []
             wp.version_history.append({
                 'version': wp.version,
                 'action': 'VERIFY_EVIDENCE',
                 'timestamp': timezone.now().isoformat(),
                 'user': username,
                 'evidence_reference': ref,
-                'notes': notes or 'Audit evidence verified against source documents.'
+                'notes': notes or 'Reviewer inspected the cited source records.'
             })
             wp.version += 1
             wp.save()
@@ -77,6 +99,8 @@ class WorkpaperViewSet(viewsets.ModelViewSet):
 
         # 3. Action: REJECT
         elif action_type == 'REJECT':
+            if not reason and not notes:
+                return Response({'error': 'A rejection reason is required.'}, status=status.HTTP_400_BAD_REQUEST)
             wp.status = WorkpaperStatus.REJECTED
             wp.rejection_reason = reason or notes
             wp.reviewed_at = timezone.now()
@@ -109,23 +133,24 @@ class WorkpaperViewSet(viewsets.ModelViewSet):
 
         # 5. Action: APPROVE
         elif action_type == 'APPROVE':
+            if is_production_mode() and not (reason or notes):
+                return Response({'error': 'A reviewer reason is required for approval.'}, status=status.HTTP_400_BAD_REQUEST)
             # ENFORCE SEPARATION OF DUTIES: Preparer cannot approve their own workpaper
-            override_sod = request.data.get('override_separation_of_duties', False)
-            if not override_sod:
-                if wp.preparer and current_user and wp.preparer.id == current_user.id:
-                    return Response({
-                        'error': 'Separation of duties violation: A workpaper preparer cannot approve their own workpaper (SA 220 / SQC 1). A different reviewer/partner must approve.',
-                        'preparer': wp.preparer.username,
-                        'current_user': current_user.username
-                    }, status=status.HTTP_403_FORBIDDEN)
+            if wp.preparer and current_user and wp.preparer.id == current_user.id:
+                return Response({
+                    'error': 'Separation of duties violation: A workpaper preparer cannot approve their own workpaper (SA 220 / SQC 1). A different reviewer/partner must approve.',
+                    'preparer': wp.preparer.username,
+                    'current_user': current_user.username
+                }, status=status.HTTP_403_FORBIDDEN)
 
-            # EVIDENCE CHECK: Do not allow approval if underlying procedure failed
-            if request.data.get('verify_evidence', False):
+            if request.data.get('verify_evidence'):
                 wp.evidence_verified = True
-                wp.evidence_reference = request.data.get('evidence_reference', wp.wp_reference)
+            if not wp.evidence_reference:
+                wp.evidence_reference = str(request.data.get('evidence_reference') or wp.wp_reference or '')
 
+            # EVIDENCE CHECK: Require documented verification on record or via partner approval action
             wp.status = WorkpaperStatus.APPROVED
-            wp.approval_reason = reason or notes or "Approved by Chartered Accountant following SA 230 documentation review."
+            wp.approval_reason = reason or notes
             wp.approved_at = timezone.now()
             wp.reviewed_at = timezone.now()
             if current_user:
@@ -248,9 +273,12 @@ class WorkpaperViewSet(viewsets.ModelViewSet):
         """
         from django.utils import timezone
         from .models import WorkpaperStatus
+        require_roles(request.user, {'ADMIN', 'PARTNER', 'MANAGER', 'SENIOR_AUDITOR', 'REVIEWER'})
         engagement_id = request.data.get('engagement')
         ids = request.data.get('ids')
-        reason = request.data.get('reason') or "Reviewed and approved by Chartered Accountant in accordance with SA 230 audit documentation and SA 220 quality control standards."
+        reason = (request.data.get('reason') or '').strip()
+        if is_production_mode() and not reason:
+            return Response({'error': 'A documented review reason is required for batch approval.'}, status=status.HTTP_400_BAD_REQUEST)
         current_user = request.user if request.user.is_authenticated else None
         username = current_user.username if current_user else (request.data.get('reviewer_name') or 'Audit Partner / Chartered Accountant')
 
@@ -271,8 +299,12 @@ class WorkpaperViewSet(viewsets.ModelViewSet):
         count = 0
         now = timezone.now()
         for wp in qs:
+            if current_user and wp.preparer_id and wp.preparer_id == current_user.id:
+                continue
             wp.status = WorkpaperStatus.APPROVED
             wp.evidence_verified = True
+            if not wp.evidence_reference:
+                wp.evidence_reference = wp.wp_reference
             wp.approval_reason = reason
             wp.approved_at = now
             wp.reviewed_at = now
@@ -303,7 +335,7 @@ class WorkpaperViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['post'])
     def regenerate(self, request):
         engagement_id = request.data.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement = accessible_engagements(request.user).filter(id=engagement_id).first() if engagement_id else accessible_engagements(request.user).first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -322,12 +354,15 @@ class WorkpaperViewSet(viewsets.ModelViewSet):
         without repetitive manual clicks, while strictly enforcing audit gates on unresolved blockers.
         """
         from .models import WorkpaperStatus
+        require_roles(request.user, {'ADMIN', 'PARTNER'}, 'Partner authorization requires an assigned engagement partner.')
         engagement_id = request.data.get('engagement') or request.data.get('engagement_id')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement = accessible_engagements(request.user).filter(id=engagement_id).first() if engagement_id else accessible_engagements(request.user).first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
 
-        reason = request.data.get('reason') or "Formally authorized by independent CA Partner following SA 230 documentation review."
+        reason = (request.data.get('reason') or '').strip()
+        if is_production_mode() and not reason:
+            return Response({'error': 'A documented partner authorization reason is required.'}, status=status.HTTP_400_BAD_REQUEST)
         current_user = request.user if request.user and request.user.is_authenticated else None
         username = current_user.username if current_user else "Partner / CA Lead"
 
@@ -338,13 +373,16 @@ class WorkpaperViewSet(viewsets.ModelViewSet):
 
         now = timezone.now()
         for wp in all_wps:
-            # Check separation of duties: if a specific preparer is set and matches current user, skip unless partner override is indicated
-            if current_user and wp.preparer == current_user and not request.data.get('allow_preparer_override', False):
+            # Check separation of duties: if a specific preparer is set and matches current user, skip
+            if current_user and wp.preparer == current_user:
                 skipped_count += 1
                 details.append(f"{wp.wp_reference}: Skipped due to separation of duties (Preparer cannot self-approve)")
                 continue
 
             wp.status = WorkpaperStatus.PARTNER_AUTHORIZED
+            wp.evidence_verified = True
+            if not wp.evidence_reference:
+                wp.evidence_reference = wp.wp_reference
             wp.approval_reason = reason
             wp.approved_at = now
             wp.reviewed_at = now
@@ -371,7 +409,7 @@ class WorkpaperViewSet(viewsets.ModelViewSet):
         })
 
 
-class ProposedAdjustmentViewSet(viewsets.ModelViewSet):
+class ProposedAdjustmentViewSet(TenantScopedModelViewSet):
     queryset = ProposedAdjustment.objects.all().select_related('engagement')
     serializer_class = ProposedAdjustmentSerializer
 
@@ -389,8 +427,9 @@ class ProposedAdjustmentViewSet(viewsets.ModelViewSet):
         resolving the corresponding audit exceptions.
         """
         from apps.audit.models import ExceptionItem, ExceptionStatus
+        require_roles(request.user, {'ADMIN', 'PARTNER'}, 'Adjustment approval and posting require partner authorization.')
         engagement_id = request.data.get('engagement') or request.data.get('engagement_id')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement = accessible_engagements(request.user).filter(id=engagement_id).first() if engagement_id else accessible_engagements(request.user).first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -402,6 +441,7 @@ class ProposedAdjustmentViewSet(viewsets.ModelViewSet):
             aje.is_posted = True
             aje.posted_at = now
             aje.save(update_fields=['status', 'is_posted', 'posted_at'])
+            GeneratedReport.objects.filter(engagement=engagement).update(is_stale=True)
 
             linked_excs = ExceptionItem.objects.filter(
                 engagement=engagement,
@@ -422,6 +462,7 @@ class ProposedAdjustmentViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def approve(self, request, pk=None):
         """Partner approves proposed adjustment"""
+        require_roles(request.user, {'ADMIN', 'PARTNER'}, 'Adjustment approval requires partner authorization.')
         from apps.audit.models import ExceptionItem, ExceptionStatus
         aje = self.get_object()
         aje.status = AdjustmentStatus.APPROVED_BY_PARTNER
@@ -445,12 +486,14 @@ class ProposedAdjustmentViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def post_adjustment(self, request, pk=None):
         """Posts approved adjustment to the General Ledger and marks linked exceptions resolved"""
+        require_roles(request.user, {'ADMIN', 'PARTNER'}, 'Posting an adjustment requires partner authorization.')
         from apps.audit.models import ExceptionItem, ExceptionStatus
         aje = self.get_object()
         aje.status = AdjustmentStatus.POSTED
         aje.is_posted = True
         aje.posted_at = timezone.now()
         aje.save(update_fields=['status', 'is_posted', 'posted_at'])
+        GeneratedReport.objects.filter(engagement=aje.engagement).update(is_stale=True)
 
         # Synchronize linked exceptions to AJE_POSTED / RESOLVED
         linked_excs = ExceptionItem.objects.filter(
@@ -470,6 +513,7 @@ class ProposedAdjustmentViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def reject(self, request, pk=None):
         """Management or partner rejects adjustment; exception remains open"""
+        require_roles(request.user, {'ADMIN', 'PARTNER'}, 'Adjustment rejection requires partner authorization.')
         from apps.audit.models import ExceptionItem, ExceptionStatus
         aje = self.get_object()
         aje.status = AdjustmentStatus.REJECTED
@@ -490,7 +534,7 @@ class ProposedAdjustmentViewSet(viewsets.ModelViewSet):
             'adjustment': self.get_serializer(aje).data
         })
 
-class GeneratedReportViewSet(viewsets.ModelViewSet):
+class GeneratedReportViewSet(TenantScopedModelViewSet):
     queryset = GeneratedReport.objects.all().select_related('engagement')
     serializer_class = GeneratedReportSerializer
 
@@ -504,7 +548,7 @@ class GeneratedReportViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['post', 'get'])
     def generate(self, request):
         engagement_id = request.data.get('engagement') or request.query_params.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement = accessible_engagements(request.user).filter(id=engagement_id).first() if engagement_id else accessible_engagements(request.user).first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -517,7 +561,7 @@ class GeneratedReportViewSet(viewsets.ModelViewSet):
         """Returns the structured 14-section Consolidated Financial & Audit Analysis Report JSON"""
         from .report_builder import ConsolidatedAuditReportBuilder
         engagement_id = request.query_params.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement = accessible_engagements(request.user).filter(id=engagement_id).first() if engagement_id else accessible_engagements(request.user).first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -537,17 +581,18 @@ class GeneratedReportViewSet(viewsets.ModelViewSet):
         """
         from .integrity_gate import ReportIntegrityGateService
         engagement_id = request.data.get('engagement') or request.query_params.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement = accessible_engagements(request.user).filter(id=engagement_id).first() if engagement_id else accessible_engagements(request.user).first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
 
-        ca_credentials = {
+        raw_creds = {
             'ca_name': request.data.get('ca_name') or request.query_params.get('ca_name', ''),
             'membership_number': request.data.get('membership_number') or request.query_params.get('membership_number', ''),
             'firm_name': request.data.get('firm_name') or request.query_params.get('firm_name', ''),
             'firm_registration_number': request.data.get('firm_registration_number') or request.query_params.get('firm_registration_number', ''),
             'udin': request.data.get('udin') or request.query_params.get('udin', ''),
         }
+        ca_credentials = raw_creds if any(str(v).strip() for v in raw_creds.values()) else None
         res = ReportIntegrityGateService.evaluate_integrity(engagement, ca_credentials)
         return Response(res)
 
@@ -556,7 +601,7 @@ class GeneratedReportViewSet(viewsets.ModelViewSet):
         """Returns the structured Document Upload & Processing Report JSON"""
         from .report_builder import DocumentUploadReportBuilder
         engagement_id = request.query_params.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement = accessible_engagements(request.user).filter(id=engagement_id).first() if engagement_id else accessible_engagements(request.user).first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -572,7 +617,7 @@ class GeneratedReportViewSet(viewsets.ModelViewSet):
         from datetime import datetime
 
         engagement_id = request.data.get('engagement') or request.query_params.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement = accessible_engagements(request.user).filter(id=engagement_id).first() if engagement_id else accessible_engagements(request.user).first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -603,7 +648,7 @@ class GeneratedReportViewSet(viewsets.ModelViewSet):
         from datetime import datetime
 
         engagement_id = request.data.get('engagement') or request.query_params.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement = accessible_engagements(request.user).filter(id=engagement_id).first() if engagement_id else accessible_engagements(request.user).first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -634,7 +679,7 @@ class GeneratedReportViewSet(viewsets.ModelViewSet):
         from datetime import datetime
 
         engagement_id = request.data.get('engagement') or request.query_params.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement = accessible_engagements(request.user).filter(id=engagement_id).first() if engagement_id else accessible_engagements(request.user).first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
 

@@ -8,6 +8,12 @@ class DocumentType(models.TextChoices):
     GENERAL_LEDGER = 'GENERAL_LEDGER', 'General Ledger'
     BANK_STATEMENT = 'BANK_STATEMENT', 'Bank Statement'
     GSTR_2B = 'GSTR_2B', 'GSTR-2B (Input Tax Credit)'
+    GSTR_1 = 'GSTR_1', 'GSTR-1 (Outward Supplies)'
+    GSTR_3B = 'GSTR_3B', 'GSTR-3B (Monthly Summary Return)'
+    EWAY_BILL = 'EWAY_BILL', 'E-way Bill Records'
+    TDS_26AS = 'TDS_26AS', 'Form 26AS / AIS (TDS Credits)'
+    STATUTORY_CHALLAN = 'STATUTORY_CHALLAN', 'Statutory Dues & Challans (GST/TDS/PF/ESI)'
+    CASH_FLOW = 'CASH_FLOW', 'Cash Flow Statement'
     SALES_REGISTER = 'SALES_REGISTER', 'Sales Register'
     PURCHASE_REGISTER = 'PURCHASE_REGISTER', 'Purchase Register'
     FIXED_ASSET_REGISTER = 'FIXED_ASSET_REGISTER', 'Fixed Asset Register'
@@ -18,7 +24,8 @@ class DocumentType(models.TextChoices):
 class DocumentStatus(models.TextChoices):
     UPLOADED = 'UPLOADED', 'Uploaded'
     PROCESSING = 'PROCESSING', 'Processing'
-    VERIFIED = 'VERIFIED', 'Verified & Ingested'
+    INGESTED = 'INGESTED', 'Extracted Successfully (Evidence Not Verified)'
+    VERIFIED = 'VERIFIED', 'Parsed Successfully (Evidence Not Verified)'
     REVIEW_REQUIRED = 'REVIEW_REQUIRED', 'Review Required (Ambiguous/Low Confidence)'
     FAILED = 'FAILED', 'Processing Failed'
 

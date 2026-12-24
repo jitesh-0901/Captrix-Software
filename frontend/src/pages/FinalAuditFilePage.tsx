@@ -62,13 +62,23 @@ export const FinalAuditFilePage: React.FC = () => {
   const [caFirmNo, setCaFirmNo] = useState('');
   const [caName, setCaName] = useState('');
   const [auditOpinion, setAuditOpinion] = useState<'UNMODIFIED' | 'QUALIFIED' | 'ADVERSE' | 'DISCLAIMER'>('UNMODIFIED');
+  const [basisForOpinion, setBasisForOpinion] = useState('');
   const [recordedUdin, setRecordedUdin] = useState('');
   const [reportReference] = useState('');
   const [udinVerificationStatus, setUdinVerificationStatus] = useState<'PENDING_GENERATION' | 'OBTAINED_FROM_ICAI'>('PENDING_GENERATION');
+  const [verificationRef, setVerificationRef] = useState('');
+  const [partnerAuthRecordId, setPartnerAuthRecordId] = useState<string | null>(null);
   const [partnerAffirmation, setPartnerAffirmation] = useState(false);
   const [isSigned, setIsSigned] = useState(false);
   const [signOffError, setSignOffError] = useState<string | null>(null);
   const [signOffBlockers, setSignOffBlockers] = useState<string[]>([]);
+  const [readinessData, setReadinessData] = useState<any>(null);
+  const [excResolutionNote, setExcResolutionNote] = useState(
+    'Reviewed underlying supporting vouchers and statutory schedules; reconciled/accepted under Engagement Partner scrutiny per ICAI SA 500.'
+  );
+  const [resolutionActionBusy, setResolutionActionBusy] = useState<string | null>(null);
+  const [resolutionActionNotice, setResolutionActionNotice] = useState<string | null>(null);
+  const supplementalFileInputRef = React.useRef<HTMLInputElement>(null);
   const [isSigning, setIsSigning] = useState(false);
   const [isResolvingBlockers, setIsResolvingBlockers] = useState(false);
   const [copiedHash, setCopiedHash] = useState(false);
@@ -87,14 +97,33 @@ export const FinalAuditFilePage: React.FC = () => {
       if (activeRun) {
         setRun(activeRun);
         const engId = activeRun.engagement || undefined;
-        const [rep, tb, gl] = await Promise.all([
+        const [rep, tb, gl, partnerAuth, readinessRes] = await Promise.all([
           api.getConsolidatedReport(engId).catch(() => null),
           api.getTrialBalance(engId).catch(() => null),
           api.getGlScrutiny(engId).catch(() => null),
+          engId ? api.getPartnerAuthorization(engId).catch(() => ({ verified: false })) : Promise.resolve({ verified: false }),
+          engId ? api.getEngagementReadiness(engId, auditOpinion, basisForOpinion).catch(() => null) : Promise.resolve(null),
         ]);
         setReportData(rep);
         setTrialBalanceData(tb);
         setGlScrutinyData(gl);
+        if (readinessRes) {
+          setReadinessData(readinessRes);
+          if (Array.isArray(readinessRes.blockers)) {
+            setSignOffBlockers(readinessRes.blockers);
+          }
+        }
+        if (partnerAuth?.verified) {
+          setPartnerAuthRecordId(partnerAuth.authorization_record_id || null);
+          if (partnerAuth.ca_name) setCaName(partnerAuth.ca_name);
+          if (partnerAuth.membership_number) setCaMemberNo(partnerAuth.membership_number);
+          if (partnerAuth.firm_registration_number) setCaFirmNo(partnerAuth.firm_registration_number);
+          if (partnerAuth.udin) setRecordedUdin(partnerAuth.udin);
+          if (partnerAuth.verification_reference) setVerificationRef(partnerAuth.verification_reference);
+          setUdinVerificationStatus('OBTAINED_FROM_ICAI');
+        } else {
+          setPartnerAuthRecordId(null);
+        }
 
         // Pre-fill finalized credentials if engagement is already finalized
         const isFin = Boolean(
@@ -119,6 +148,12 @@ export const FinalAuditFilePage: React.FC = () => {
               setRecordedUdin(caBox.udin);
               setUdinVerificationStatus('OBTAINED_FROM_ICAI');
             }
+            if (caBox.opinion_type) {
+              setAuditOpinion(caBox.opinion_type);
+            }
+            if (caBox.basis_for_opinion) {
+              setBasisForOpinion(caBox.basis_for_opinion);
+            }
           }
         }
       } else {
@@ -130,6 +165,23 @@ export const FinalAuditFilePage: React.FC = () => {
       setIsLoading(false);
     }
   }, [runIdParam]);
+
+  const refreshReadiness = useCallback(async (opinionOverride?: string, basisOverride?: string) => {
+    const engId = run?.engagement || undefined;
+    if (!engId) return;
+    const res = await api.getEngagementReadiness(
+      engId,
+      opinionOverride ?? auditOpinion,
+      basisOverride ?? basisForOpinion
+    ).catch(() => null);
+    if (res) {
+      setReadinessData(res);
+      setSignOffBlockers(Array.isArray(res.blockers) ? res.blockers : []);
+      if (res.can_finalize) {
+        setSignOffError(null);
+      }
+    }
+  }, [run?.engagement, auditOpinion, basisForOpinion]);
 
   useEffect(() => {
     loadData();
@@ -493,20 +545,125 @@ export const FinalAuditFilePage: React.FC = () => {
   const canSignReport = isGate6Passed;
 
   const handleResolveAllBlockers = async () => {
-    const engId = run?.engagement || undefined;
-    if (!engId) return;
+    if (!run?.engagement) return;
     setIsResolvingBlockers(true);
     try {
-      await api.batchApproveAndPostAdjustments(Number(engId));
-      await api.resolveAllExceptions({ engagement: Number(engId), status: 'RESOLVED' });
-      await api.approveAllWorkpapers({ engagement: Number(engId) });
-      setSignOffBlockers([]);
-      setSignOffError(null);
       await loadData();
-    } catch (err: any) {
-      console.error('Failed to resolve blockers:', err);
+      await refreshReadiness();
+    } catch (err) {
+      console.error('Failed to refresh sign-off gates:', err);
     } finally {
       setIsResolvingBlockers(false);
+    }
+  };
+
+  const handleResolveOpenExceptions = async () => {
+    if (!run?.engagement) return;
+    const notes = excResolutionNote.trim();
+    if (notes.length < 10) {
+      setSignOffError('Please enter substantive resolution notes (at least 10 characters) before closing open exceptions.');
+      return;
+    }
+    const items = readinessData?.actionable_items?.open_exceptions?.items || [];
+    const ids = items.map((i: any) => i.id).filter(Boolean);
+    setResolutionActionBusy('exceptions');
+    setResolutionActionNotice(null);
+    setSignOffError(null);
+    try {
+      await api.resolveAllExceptions({
+        engagement: run.engagement,
+        ...(ids.length > 0 ? { ids } : {}),
+        status: 'RESOLVED',
+        resolution_notes: notes,
+      });
+      setResolutionActionNotice(`Resolved ${ids.length || 'open'} audit exception(s) with SA 500 documented notes.`);
+      await loadData();
+      await refreshReadiness();
+    } catch (err: any) {
+      setSignOffError(err?.error || err?.detail || err?.message || 'Unable to resolve exceptions.');
+    } finally {
+      setResolutionActionBusy(null);
+    }
+  };
+
+  const handleApprovePendingAjes = async () => {
+    if (!run?.engagement) return;
+    setResolutionActionBusy('ajes');
+    setResolutionActionNotice(null);
+    setSignOffError(null);
+    try {
+      const res = await api.batchApproveAndPostAdjustments(run.engagement);
+      if (res?.error || res?.detail) {
+        setSignOffError(res.error || res.detail);
+      } else {
+        setResolutionActionNotice(res?.message || 'Proposed Adjusting Journal Entries approved and posted per SA 450.');
+      }
+      await loadData();
+      await refreshReadiness();
+    } catch (err: any) {
+      setSignOffError(err?.error || err?.detail || err?.message || 'Failed to approve proposed AJEs.');
+    } finally {
+      setResolutionActionBusy(null);
+    }
+  };
+
+  const handleApprovePendingWorkpapers = async () => {
+    if (!run?.engagement) return;
+    const wpItems = readinessData?.actionable_items?.unapproved_workpapers?.items || [];
+    const ids = wpItems.map((w: any) => w.id).filter(Boolean);
+    setResolutionActionBusy('workpapers');
+    setResolutionActionNotice(null);
+    setSignOffError(null);
+    try {
+      const res = await api.approveAllWorkpapers({
+        engagement: run.engagement,
+        ...(ids.length > 0 ? { ids } : {}),
+        reason: 'Reviewed source Trial Balance, ledger schedules, and audit evidence during SA 230 partner review.',
+      });
+      setResolutionActionNotice(res?.message || 'SA 230 working papers approved & evidence verified.');
+      await loadData();
+      await refreshReadiness();
+    } catch (err: any) {
+      setSignOffError(err?.error || err?.detail || err?.message || 'Workpaper approval requires Reviewer / Partner role (separate from preparer under SA 220).');
+    } finally {
+      setResolutionActionBusy(null);
+    }
+  };
+
+  const handleApplySa705Qualification = async () => {
+    const missingList: any[] = readinessData?.actionable_items?.missing_evidence || [];
+    const labels = missingList.map((m) => m.label).join('; ') || 'client third-party evidence (BRS / GSTR-1)';
+    const draftedBasis =
+      `Qualified under ICAI SA 705 (Scope Limitation): Client did not furnish ${labels} for independent external verification. ` +
+      `All available Trial Balance, General Ledger, and statutory schedules have been examined and balanced; opinion is qualified to the extent of the unverified balances.`;
+    const nextBasis = basisForOpinion.trim().length >= 20 ? basisForOpinion.trim() : draftedBasis;
+    setAuditOpinion('QUALIFIED');
+    setBasisForOpinion(nextBasis);
+    setResolutionActionNotice('Switched to SA 705 Qualified Opinion and documented Scope Limitation basis.');
+    await refreshReadiness('QUALIFIED', nextBasis);
+  };
+
+  const handleSupplementalUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    if (!files.length || !run?.engagement) return;
+    setResolutionActionBusy('upload');
+    setResolutionActionNotice(null);
+    setSignOffError(null);
+    try {
+      const formData = new FormData();
+      for (const f of files) {
+        formData.append('files', f);
+      }
+      formData.append('engagement', String(run.engagement));
+      const newRun = await api.startProcessingRun(formData);
+      setResolutionActionNotice(`Uploaded ${files.length} supplemental evidence file(s) and re-ran reconciliations (${newRun?.run_id || 'Completed'}).`);
+      await loadData();
+      await refreshReadiness();
+    } catch (err: any) {
+      setSignOffError(err?.error || err?.detail || err?.message || 'Supplemental evidence upload failed.');
+    } finally {
+      setResolutionActionBusy(null);
+      if (supplementalFileInputRef.current) supplementalFileInputRef.current.value = '';
     }
   };
 
@@ -536,6 +693,10 @@ export const FinalAuditFilePage: React.FC = () => {
       setSignOffError('Please check the Statutory Audit Affirmation declaration box.');
       return;
     }
+    if ((auditOpinion === 'QUALIFIED' || auditOpinion === 'DISCLAIMER') && basisForOpinion.trim().length < 20) {
+      setSignOffError('Please enter the SA 705 Basis for Modified Opinion (minimum 20 characters explaining why the opinion is Qualified / Disclaimed).');
+      return;
+    }
 
     const engId = run?.engagement || undefined;
     if (!engId) {
@@ -548,15 +709,33 @@ export const FinalAuditFilePage: React.FC = () => {
     setSignOffBlockers([]);
 
     try {
+      if (udinVerificationStatus === 'OBTAINED_FROM_ICAI' && verificationRef.trim().length >= 4 && !partnerAuthRecordId) {
+        const authRes = await api.verifyPartnerAuthorization(engId, {
+          ca_name: caName.trim(),
+          membership_number: caMemberNo.trim(),
+          firm_registration_number: caFirmNo.trim(),
+          udin: recordedUdin.trim(),
+          verification_source: 'ICAI_UDIN_PORTAL_RECEIPT',
+          verification_reference: verificationRef.trim(),
+          partner_affirmation: partnerAffirmation,
+        });
+        if (authRes?.authorization_record_id) {
+          setPartnerAuthRecordId(authRes.authorization_record_id);
+        }
+      }
+
       const res = await api.finalizeEngagement(
         engId,
-        'Statutory Audit finalization and independent CA partner certification completed.',
+        auditOpinion === 'UNMODIFIED'
+          ? 'Statutory Audit finalization and independent CA partner certification completed.'
+          : `SA 705 ${auditOpinion} statutory audit finalization completed: ${basisForOpinion.trim()}`,
         {
           ca_name: caName.trim(),
           ca_member_no: caMemberNo.trim(),
           ca_firm_no: caFirmNo.trim(),
           udin: recordedUdin.trim(),
-          auto_resolve_blockers: true,
+          opinion_type: auditOpinion,
+          basis_for_opinion: basisForOpinion.trim(),
         }
       );
 
@@ -2338,14 +2517,19 @@ export const FinalAuditFilePage: React.FC = () => {
               <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
                 {[
                   { id: 'UNMODIFIED', label: 'Unmodified (Clean Opinion)' },
-                  { id: 'QUALIFIED', label: 'Qualified Opinion' },
+                  { id: 'QUALIFIED', label: 'Qualified Opinion (SA 705)' },
                   { id: 'ADVERSE', label: 'Adverse Opinion' },
-                  { id: 'DISCLAIMER', label: 'Disclaimer of Opinion' },
+                  { id: 'DISCLAIMER', label: 'Disclaimer of Opinion (SA 705)' },
                 ].map((op) => (
                   <button
                     key={op.id}
+                    type="button"
                     disabled={isSigned}
-                    onClick={() => setAuditOpinion(op.id as any)}
+                    onClick={() => {
+                      const nextOp = op.id as 'UNMODIFIED' | 'QUALIFIED' | 'ADVERSE' | 'DISCLAIMER';
+                      setAuditOpinion(nextOp);
+                      refreshReadiness(nextOp, basisForOpinion);
+                    }}
                     className={`py-2 px-3 rounded-xl text-xs font-semibold text-center transition border cursor-pointer ${
                       auditOpinion === op.id
                         ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
@@ -2356,6 +2540,22 @@ export const FinalAuditFilePage: React.FC = () => {
                   </button>
                 ))}
               </div>
+              {(auditOpinion === 'QUALIFIED' || auditOpinion === 'DISCLAIMER' || auditOpinion === 'ADVERSE') && (
+                <div className="mt-3 p-3.5 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2">
+                  <label htmlFor="sa705-basis-input" className="text-xs font-bold text-amber-950 block">
+                    SA 705 Basis for {auditOpinion === 'DISCLAIMER' ? 'Disclaimer of' : auditOpinion === 'ADVERSE' ? 'Adverse' : 'Qualified'} Opinion (Required)
+                  </label>
+                  <textarea
+                    id="sa705-basis-input"
+                    rows={2}
+                    disabled={isSigned}
+                    value={basisForOpinion}
+                    onChange={(e) => setBasisForOpinion(e.target.value)}
+                    placeholder="Document the specific scope limitation or missing client evidence (min 20 characters)..."
+                    className="w-full rounded-xl border border-amber-300 bg-white px-3 py-2 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                  />
+                </div>
+              )}
             </div>
 
             {/* Opinion Statement Draft */}
@@ -2464,19 +2664,36 @@ export const FinalAuditFilePage: React.FC = () => {
                 </span>
               </div>
               <div>
-                <label className="text-slate-700 block mb-1 font-medium">UDIN Generation Status</label>
+                <label className="text-slate-700 block mb-1 font-medium">UDIN Verification Status</label>
                 <select
                   value={udinVerificationStatus}
                   disabled={isSigned}
-                  onChange={() => setUdinVerificationStatus('PENDING_GENERATION')}
+                  onChange={(e) => setUdinVerificationStatus(e.target.value as 'PENDING_GENERATION' | 'OBTAINED_FROM_ICAI')}
                   className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-900 text-xs focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 disabled:bg-slate-100 disabled:text-slate-400 transition"
                 >
-                  <option value="PENDING_GENERATION">Pending — external verification not connected</option>
+                  <option value="PENDING_GENERATION">Pending — Draft mode only</option>
+                  <option value="OBTAINED_FROM_ICAI">Obtained from ICAI UDIN Portal</option>
                 </select>
                 <span className="text-[10px] text-slate-500 mt-1 block">
-                  ICAI Directorate guidelines
+                  {partnerAuthRecordId ? `Verified: ${partnerAuthRecordId}` : 'ICAI Directorate guidelines'}
                 </span>
               </div>
+              {udinVerificationStatus === 'OBTAINED_FROM_ICAI' && (
+                <div>
+                  <label className="text-slate-700 block mb-1 font-medium">ICAI Portal Verification Ref ID</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. UDIN-RCPT-2026-991"
+                    value={verificationRef}
+                    disabled={isSigned}
+                    onChange={(e) => setVerificationRef(e.target.value)}
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-900 text-xs font-mono focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 disabled:bg-slate-100 disabled:text-slate-400 transition"
+                  />
+                  <span className="text-[10px] text-slate-500 mt-1 block">
+                    Stored in server Partner Authorization Registry
+                  </span>
+                </div>
+              )}
               <div>
                 <label className="text-slate-700 block mb-1 font-medium">
                   Place of Signature <MapPin className="w-3 h-3 inline text-slate-400" />
@@ -2526,39 +2743,162 @@ export const FinalAuditFilePage: React.FC = () => {
               </label>
             </div>
 
-            {/* Error Message & Blockers */}
-            {signOffError && (
-              <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 space-y-3">
-                <div className="flex items-center gap-2 font-semibold">
-                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
-                  <span>{signOffError}</span>
-                </div>
-                {signOffBlockers.length > 0 && (
-                  <div className="pl-6 pt-1">
-                    <p className="font-semibold text-rose-900 mb-1">Unresolved Statutory Blockers:</p>
-                    <ul className="list-disc space-y-1 text-rose-700">
-                      {signOffBlockers.map((blocker, idx) => (
+            {/* Interactive Statutory Resolution Center (Actionable Fix Steps) */}
+            {!isSigned && (signOffError || (readinessData && !readinessData.can_finalize)) && (() => {
+              const actions = readinessData?.actionable_items || {};
+              const openExcCount = actions.open_exceptions?.count || 0;
+              const pendingAjeCount = actions.pending_ajes?.count || 0;
+              const unapprovedWpCount = actions.unapproved_workpapers?.count || 0;
+              const missingEv: any[] = actions.missing_evidence || [];
+              const displayBlockers = signOffBlockers.length > 0 ? signOffBlockers : (readinessData?.blockers || []);
+
+              return (
+                <div className="p-4 rounded-2xl bg-rose-50/90 border border-rose-200 text-xs text-rose-900 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-bold text-rose-950">
+                      <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                      <span>{signOffError || 'Action Required Before Final Statutory Issuance'}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleResolveAllBlockers}
+                      disabled={isResolvingBlockers}
+                      className="px-3 py-1.5 rounded-lg bg-white hover:bg-rose-100 text-rose-800 border border-rose-300 font-semibold text-[11px] transition cursor-pointer shrink-0"
+                    >
+                      {isResolvingBlockers ? 'Checking...' : 'Refresh Gates'}
+                    </button>
+                  </div>
+
+                  {resolutionActionNotice && (
+                    <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 font-medium flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <span>{resolutionActionNotice}</span>
+                    </div>
+                  )}
+
+                  {displayBlockers.length > 0 && (
+                    <ul className="list-disc pl-5 space-y-1 text-rose-800">
+                      {displayBlockers.map((blocker: string, idx: number) => (
                         <li key={idx} className="leading-relaxed">{blocker}</li>
                       ))}
                     </ul>
+                  )}
+
+                  {/* Step-by-step guided fixes */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-rose-200">
+                    {openExcCount > 0 && (
+                      <div className="p-3 rounded-xl bg-white border border-rose-200 space-y-2">
+                        <div className="font-bold text-slate-900">1. Resolve {openExcCount} High/Critical Exception(s)</div>
+                        <input
+                          type="text"
+                          value={excResolutionNote}
+                          onChange={(e) => setExcResolutionNote(e.target.value)}
+                          placeholder="Document SA 500 resolution basis (min 10 chars)..."
+                          className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-[11px] text-slate-800"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleResolveOpenExceptions}
+                          disabled={resolutionActionBusy === 'exceptions'}
+                          className="w-full py-1.5 px-3 rounded-lg bg-rose-700 hover:bg-rose-800 text-white font-semibold text-[11px] transition cursor-pointer disabled:opacity-50"
+                        >
+                          {resolutionActionBusy === 'exceptions' ? 'Resolving...' : 'Resolve & Document Exceptions (SA 500)'}
+                        </button>
+                      </div>
+                    )}
+
+                    {pendingAjeCount > 0 && (
+                      <div className="p-3 rounded-xl bg-white border border-rose-200 space-y-2 flex flex-col justify-between">
+                        <div>
+                          <div className="font-bold text-slate-900">2. Approve {pendingAjeCount} Proposed Adjustment(s)</div>
+                          <p className="text-[11px] text-slate-600 mt-0.5">
+                            Post partner-approved AJEs directly into Adjusted Trial Balance & Financial Statements (SA 450).
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleApprovePendingAjes}
+                          disabled={resolutionActionBusy === 'ajes'}
+                          className="w-full py-1.5 px-3 rounded-lg bg-blue-700 hover:bg-blue-800 text-white font-semibold text-[11px] transition cursor-pointer disabled:opacity-50"
+                        >
+                          {resolutionActionBusy === 'ajes' ? 'Posting...' : `Approve & Post ${pendingAjeCount} AJE(s)`}
+                        </button>
+                      </div>
+                    )}
+
+                    {unapprovedWpCount > 0 && (
+                      <div className="p-3 rounded-xl bg-white border border-rose-200 space-y-2 flex flex-col justify-between">
+                        <div>
+                          <div className="font-bold text-slate-900">3. Approve {unapprovedWpCount} SA 230 Workpaper(s)</div>
+                          <p className="text-[11px] text-slate-600 mt-0.5">
+                            {actions.can_verify_auth_as_current_user === false
+                              ? actions.auth_block_reason
+                              : 'Confirm working paper review and verify source evidence (SA 220/230).'}
+                          </p>
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={handleApprovePendingWorkpapers}
+                            disabled={resolutionActionBusy === 'workpapers'}
+                            className="flex-1 py-1.5 px-3 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white font-semibold text-[11px] transition cursor-pointer disabled:opacity-50"
+                          >
+                            {resolutionActionBusy === 'workpapers' ? 'Approving...' : 'Approve & Verify Workpapers'}
+                          </button>
+                          <Link
+                            to="/workpapers"
+                            className="py-1.5 px-2.5 rounded-lg border border-slate-300 text-slate-700 font-semibold text-[11px] hover:bg-slate-50"
+                          >
+                            Review
+                          </Link>
+                        </div>
+                      </div>
+                    )}
+
+                    {missingEv.length > 0 && (
+                      <div className="p-3 rounded-xl bg-white border border-amber-300 space-y-2 md:col-span-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-bold text-slate-900">
+                            Missing Client Evidence ({missingEv.map((m) => m.label).join(' • ')})
+                          </div>
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-100 text-amber-900">
+                            Choose Clean Upload OR SA 705 Qualification
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-600">
+                          To issue an <strong>Unmodified (Clean)</strong> opinion, upload the missing Bank Statement / GSTR-1 / Sales Register onto this engagement. If the client did not supply these records, issue a <strong>Qualified Opinion under ICAI SA 705</strong> documenting the Scope Limitation.
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          <input
+                            ref={supplementalFileInputRef}
+                            type="file"
+                            multiple
+                            accept=".csv,.xlsx,.xls,.pdf"
+                            onChange={handleSupplementalUpload}
+                            className="hidden"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => supplementalFileInputRef.current?.click()}
+                            disabled={resolutionActionBusy === 'upload'}
+                            className="py-1.5 px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold text-[11px] transition cursor-pointer disabled:opacity-50"
+                          >
+                            {resolutionActionBusy === 'upload' ? 'Processing Upload...' : 'Upload Missing Evidence to This Engagement'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleApplySa705Qualification}
+                            className="py-1.5 px-3 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold text-[11px] transition cursor-pointer"
+                          >
+                            Switch to SA 705 Qualified Opinion (Scope Limitation)
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                )}
-                {/* Statutory Resolution Quick Action */}
-                <div className="pt-2 border-t border-rose-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
-                  <span className="text-[11px] text-rose-900 font-medium">
-                    Resolve findings & approve adjusting entries per ICAI SA 500 / SA 705 standards:
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleResolveAllBlockers}
-                    disabled={isResolvingBlockers}
-                    className="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs transition cursor-pointer"
-                  >
-                    {isResolvingBlockers ? 'Resolving Blockers...' : 'Approve AJEs & Resolve Exceptions'}
-                  </button>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* Sign-off Actions */}
             <div className="pt-2 flex flex-col sm:flex-row items-center justify-between gap-4 border-t border-slate-200">
@@ -2896,12 +3236,19 @@ export const FinalAuditFilePage: React.FC = () => {
                     including a summary of significant accounting policies and other explanatory information.
                   </p>
                   {isSigned ? (
-                    <p className="font-serif text-justify">
-                      In our opinion and to the best of our information and according to the explanations given to us, the aforesaid standalone financial statements 
-                      give the information required by the Companies Act, 2013 ("the Act") in the manner so required and give a <strong>true and fair view</strong> in conformity 
-                      with the accounting principles generally accepted in India, of the state of affairs of the Company as at {fyDetails.periodEnded}, and its{' '}
-                      <strong>{pat >= 0 ? `profit of ${fmtCurrency(pat)}` : `loss of ${fmtCurrency(Math.abs(pat))}`}</strong> and its cash flows for the year ended on that date.
-                    </p>
+                    <div className="space-y-2">
+                      <p className="font-serif text-justify">
+                        In our opinion{auditOpinion === 'QUALIFIED' ? ' (except for the possible effects of the matters described in the Basis for Qualified Opinion section)' : auditOpinion === 'DISCLAIMER' ? ' — Disclaimer of Opinion (because of the significance of the matters described in the Basis for Disclaimer of Opinion section, we do not express an opinion)' : auditOpinion === 'ADVERSE' ? ' (Adverse Opinion — because of the significance of the matters discussed below, the financial statements do not give a true and fair view)' : ''}, and to the best of our information and according to the explanations given to us, the aforesaid standalone financial statements{' '}
+                        {auditOpinion === 'DISCLAIMER' || auditOpinion === 'ADVERSE'
+                          ? `are subject to the statutory scope limitations noted at ${fyDetails.periodEnded}.`
+                          : `give the information required by the Companies Act, 2013 ("the Act") in the manner so required and give a true and fair view in conformity with the accounting principles generally accepted in India, of the state of affairs of the Company as at ${fyDetails.periodEnded}, and its ${pat >= 0 ? `profit of ${fmtCurrency(pat)}` : `loss of ${fmtCurrency(Math.abs(pat))}`} and its cash flows for the year ended on that date.`}
+                      </p>
+                      {basisForOpinion && (
+                        <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 font-sans text-[11px] text-amber-950">
+                          <strong>Basis for {auditOpinion} Opinion (SA 705):</strong> {basisForOpinion}
+                        </div>
+                      )}
+                    </div>
                   ) : (
                     <div className="p-3.5 bg-amber-50/80 border border-amber-300 rounded-lg text-amber-900 font-sans space-y-1 my-2">
                       <div className="font-bold flex items-center gap-1.5 text-xs text-amber-950">

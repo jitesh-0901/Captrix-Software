@@ -1,13 +1,14 @@
 from rest_framework import viewsets, status
 from rest_framework.response import Response
 from rest_framework.decorators import action
+from apps.core.security import TenantScopedModelViewSet, accessible_engagements
 from .models import ReconciliationRun, ReconciliationItem
 from .serializers import ReconciliationRunSerializer, ReconciliationItemSerializer
 from .services import BankReconciliationEngine, GstItcReconciliationEngine
 from apps.companies.models import Engagement
 from decimal import Decimal
 
-class ReconciliationRunViewSet(viewsets.ModelViewSet):
+class ReconciliationRunViewSet(TenantScopedModelViewSet):
     queryset = ReconciliationRun.objects.all().select_related('engagement').prefetch_related('items')
     serializer_class = ReconciliationRunSerializer
 
@@ -24,7 +25,11 @@ class ReconciliationRunViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def approve_match(self, request, pk=None):
         item_id = request.data.get('item_id')
-        item = ReconciliationItem.objects.filter(reconciliation_run_id=pk, id=item_id).first()
+        item = ReconciliationItem.objects.filter(
+            reconciliation_run_id=pk,
+            id=item_id,
+            reconciliation_run__in=self.get_queryset(),
+        ).first()
         if not item:
             return Response({'error': 'Item not found'}, status=status.HTTP_404_NOT_FOUND)
         item.is_approved = True
@@ -45,7 +50,8 @@ class ReconciliationRunViewSet(viewsets.ModelViewSet):
     def run_cross_document(self, request):
         """Triggers complete suite of cross-document reconciliations"""
         engagement_id = request.data.get('engagement')
-        engagement = Engagement.objects.filter(id=engagement_id).first() if engagement_id else Engagement.objects.first()
+        engagement_qs = accessible_engagements(request.user)
+        engagement = engagement_qs.filter(id=engagement_id).first() if engagement_id else engagement_qs.first()
         if not engagement:
             return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -57,7 +63,59 @@ class ReconciliationRunViewSet(viewsets.ModelViewSet):
             'runs': serializer.data
         }, status=status.HTTP_201_CREATED)
 
-class ReconciliationItemViewSet(viewsets.ModelViewSet):
+    @action(detail=False, methods=['post'])
+    def recalculate_brs(self, request):
+        """Re-executes Bank Reconciliation with a custom matching date tolerance window."""
+        engagement_id = request.data.get('engagement')
+        engagement_qs = accessible_engagements(request.user)
+        engagement = engagement_qs.filter(id=engagement_id).first() if engagement_id else engagement_qs.first()
+        if not engagement:
+            return Response({'error': 'No engagement found'}, status=status.HTTP_404_NOT_FOUND)
+
+        try:
+            tolerance_days = int(request.data.get('date_tolerance_days', 5))
+        except (TypeError, ValueError):
+            return Response({'error': 'Invalid date_tolerance_days value'}, status=status.HTTP_400_BAD_REQUEST)
+        tolerance_days = max(1, min(30, tolerance_days))
+
+        existing_run = self.get_queryset().filter(engagement=engagement, recon_type='BANK').order_by('-id').first()
+        if not existing_run:
+            return Response(
+                {'error': 'No Bank Reconciliation data found for this engagement. Upload Bank Statement & General Ledger first.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        cb_items = []
+        bank_items = []
+        for it in existing_run.items.all():
+            item_dict = {
+                'date': it.item_date,
+                'ref': it.reference_number,
+                'desc': it.description,
+                'party': it.party_name,
+                'amount': str(it.amount),
+                'source_ref': it.raw_source_ref,
+            }
+            if it.source_type == 'CASHBOOK':
+                item_dict['type'] = 'DEPOSIT' if it.debit_amount > Decimal('0.00') else 'WITHDRAWAL'
+                cb_items.append(item_dict)
+            else:
+                item_dict['type'] = 'DEPOSIT' if it.credit_amount > Decimal('0.00') else 'WITHDRAWAL'
+                bank_items.append(item_dict)
+
+        new_run = BankReconciliationEngine.execute_reconciliation(
+            engagement=engagement,
+            as_of_date=existing_run.as_of_date,
+            cashbook_items=cb_items,
+            bank_items=bank_items,
+            starting_cashbook_balance=existing_run.balance_per_books,
+            actual_statement_balance=existing_run.balance_per_statement,
+            date_tolerance_days=tolerance_days,
+        )
+        serializer = self.get_serializer(new_run)
+        return Response({'message': f'BRS recalculated with ±{tolerance_days} day matching tolerance.', 'run': serializer.data})
+
+class ReconciliationItemViewSet(TenantScopedModelViewSet):
     queryset = ReconciliationItem.objects.all()
     serializer_class = ReconciliationItemSerializer
 

@@ -312,12 +312,12 @@ class TestPhase5AndPhase6Suite:
             sec_key = f"section_{sec_letter}"
             assert sec_key in report, f"Missing section {sec_key} in consolidated audit report"
 
-        # Verify specific grounded calculations (PAT = PBT 20M less 25% corporate tax provision 5M = 15M)
+        # Verify specific grounded calculations (PBT/PAT = 45M - 25M = 20M when no tax account supplied)
         assert report["section_a"]["cin"] == "U72200MH2021PTC123456"
         assert report["section_b"]["trial_balance_balanced"] is True
         assert Decimal(report["section_c"]["revenue_from_operations"]) == Decimal('45000000.00')
         assert Decimal(report["section_c"]["total_expenses"]) == Decimal('25000000.00')
-        assert Decimal(report["section_c"]["net_profit_loss"]) == Decimal('15000000.00')
+        assert Decimal(report["section_c"]["net_profit_loss"]) == Decimal('20000000.00')
         assert "STATUTORY AUDITOR MANDATORY DISCLAIMER" in report["section_n"]["statutory_auditor_disclaimer"]
 
     def test_multi_format_exports_pdf_excel_csv(self):

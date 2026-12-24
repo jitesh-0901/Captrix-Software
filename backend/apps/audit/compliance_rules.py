@@ -74,8 +74,19 @@ class ComplianceRule:
                 'citation': self.official_citation
             }
 
-        # Run deterministic evaluation
-        return self.evaluator_fn(engagement, context_data, self)
+        # A deterministic scan of request-supplied rows can identify candidates,
+        # but cannot attest that the population is complete or evidence authentic.
+        result = self.evaluator_fn(engagement, context_data, self)
+        result['evidence_status'] = 'NOT_INDEPENDENTLY_VERIFIED'
+        if result.get('status') == 'COMPLIANT':
+            result['status'] = 'REVIEW_REQUIRED'
+            result['finding'] = (
+                f"No exception was detected in the supplied rows for {self.title}; "
+                "population completeness and primary evidence were not independently verified. "
+                "This is not a compliance conclusion."
+            )
+            result['recommended_action'] = "Confirm population completeness, inspect primary evidence, and obtain auditor approval before concluding."
+        return result
 
 
 class ComplianceRuleRegistry:

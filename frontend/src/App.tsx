@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { Sidebar } from './components/Sidebar';
 import { DashboardPage } from './pages/DashboardPage';
@@ -14,13 +14,57 @@ import { ClientsPage } from './pages/ClientsPage';
 import { EngagementsPage } from './pages/EngagementsPage';
 import { ReviewQueuePage } from './pages/ReviewQueuePage';
 import { SettingsPage } from './pages/SettingsPage';
+import { AdminPage } from './pages/AdminPage';
 import { NotFoundPage } from './pages/NotFoundPage';
+import { LoginPage } from './pages/LoginPage';
+import { api } from './services/api';
+
+type CurrentUser = {
+  id?: number;
+  username?: string;
+  role?: string;
+  firm_name?: string;
+  is_admin?: boolean;
+  is_superuser?: boolean;
+  is_staff?: boolean;
+};
 
 export function App() {
+  const [user, setUser] = useState<CurrentUser | null>(null);
+  const [isCheckingSession, setIsCheckingSession] = useState(true);
+
+  useEffect(() => {
+    let active = true;
+    api.getCurrentUser()
+      .then((currentUser) => {
+        if (active) setUser(currentUser && !Array.isArray(currentUser) ? currentUser : null);
+      })
+      .catch(() => {
+        if (active) setUser(null);
+      })
+      .finally(() => {
+        if (active) setIsCheckingSession(false);
+      });
+    return () => { active = false; };
+  }, []);
+
+  const handleLogout = async () => {
+    try {
+      await api.logout();
+    } finally {
+      setUser(null);
+    }
+  };
+
+  if (isCheckingSession) {
+    return <main className="flex min-h-screen items-center justify-center bg-slate-50 text-slate-600">Checking your session…</main>;
+  }
+  if (!user) return <LoginPage onLogin={(authenticatedUser) => setUser(authenticatedUser)} />;
+
   return (
     <BrowserRouter>
       <div className="flex min-h-screen bg-slate-50 font-sans">
-        <Sidebar />
+        <Sidebar user={user} onLogout={handleLogout} />
         <div className="flex-1 min-w-0 pt-14 md:pt-0">
           <Routes>
             {/* The 12 Primary Statutory Auditor Navigation Sections */}
@@ -37,6 +81,7 @@ export function App() {
             <Route path="/review-queue" element={<ReviewQueuePage />} />
             <Route path="/final-audit-file" element={<FinalAuditFilePage />} />
             <Route path="/history" element={<HistoryPage />} />
+            <Route path="/admin" element={<AdminPage currentUser={user} />} />
             <Route path="/settings" element={<SettingsPage />} />
 
             {/* Seamless Redirects for Legacy URLs */}

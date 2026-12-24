@@ -165,7 +165,7 @@ class ConsolidatedAuditReportBuilder:
         # SECTION B: Executive Summary
         # ---------------------------------------------------------
         docs_count = engagement.documents.count()
-        docs_verified = engagement.documents.filter(status=DocumentStatus.VERIFIED).count()
+        docs_verified = engagement.documents.filter(status__in=[DocumentStatus.INGESTED, DocumentStatus.VERIFIED]).count()
         docs_review = engagement.documents.filter(status=DocumentStatus.REVIEW_REQUIRED).count()
         docs_failed = engagement.documents.filter(status=DocumentStatus.FAILED).count()
 
@@ -183,19 +183,26 @@ class ConsolidatedAuditReportBuilder:
         verified_filenames = [
             str(d.get('original_filename', '')).lower()
             for d in uploaded_doc_records
-            if str(d.get('status', '')).upper() == 'VERIFIED'
+            if str(d.get('status', '')).upper() in {'VERIFIED', 'INGESTED'}
         ]
         verified_types = {
             str(d.get('document_type', '')).upper()
             for d in uploaded_doc_records
-            if str(d.get('status', '')).upper() == 'VERIFIED'
+            if str(d.get('status', '')).upper() in {'VERIFIED', 'INGESTED'}
         }
-        has_gstr1 = any('gstr-1' in f or 'gstr1' in f for f in verified_filenames)
-        has_eway = any('eway' in f or 'e-way' in f or 'e_way' in f for f in verified_filenames)
+        has_gstr1 = ('GSTR_1' in verified_types) or any('gstr-1' in f or 'gstr1' in f for f in verified_filenames)
+        has_eway = ('EWAY_BILL' in verified_types) or any('eway' in f or 'e-way' in f or 'e_way' in f for f in verified_filenames)
         has_sales_reg = ('SALES_REGISTER' in verified_types) or any('sales' in f for f in verified_filenames)
 
         from .integrity_gate import ReportIntegrityGateService
-        gate_result = ReportIntegrityGateService.evaluate_integrity(engagement)
+        fin_meta = (getattr(engagement, 'finalization_metadata', None) or {}) if isinstance(getattr(engagement, 'finalization_metadata', None), dict) else {}
+        recorded_opinion = fin_meta.get('opinion_type', 'UNMODIFIED')
+        recorded_basis = fin_meta.get('basis_for_opinion', '')
+        gate_result = ReportIntegrityGateService.evaluate_integrity(
+            engagement,
+            opinion_type=recorded_opinion,
+            basis_for_opinion=recorded_basis,
+        )
         is_final_certified = bool(engagement.is_finalized and gate_result.get('is_ready_for_final_issue', False))
 
         procs_executed = engagement.procedure_executions.count()
@@ -218,11 +225,14 @@ class ConsolidatedAuditReportBuilder:
         prepared_wps = engagement.workpapers.filter(status__in=[WorkpaperStatus.PREPARED, WorkpaperStatus.DRAFT]).count()
         unreviewed_wps = engagement.workpapers.exclude(status__in=[WorkpaperStatus.APPROVED, WorkpaperStatus.PARTNER_AUTHORIZED]).count()
 
+        pending_ajes_count = engagement.adjustments.filter(is_posted=False).count()
         next_actions = []
         if critical_excs > 0:
             next_actions.append(f"Review and resolve {critical_excs} critical audit exceptions")
         if open_excs > 0:
-            next_actions.append(f"Evaluate and authorize {open_excs} proposed adjusting journal entries (AJE)")
+            next_actions.append(f"Review and resolve {open_excs} open audit exceptions")
+        if pending_ajes_count > 0:
+            next_actions.append(f"Evaluate and authorize {pending_ajes_count} proposed adjusting journal entries (AJE)")
         if tb and not tb.is_balanced:
             next_actions.append(f"Reconcile Trial Balance variance of ₹{abs(tb.difference_amount):,.2f}")
         if brs and (brs.status != 'BALANCED' or brs_unmatched > 0 or brs_unrec_diff > Decimal('0.00')):
@@ -298,6 +308,51 @@ class ConsolidatedAuditReportBuilder:
             fin_statements = TrialBalanceService.compile_financial_statements(acc_list)
 
         if fin_statements:
+            # Apply posted adjusting journal entries (is_posted=True) to present true audited statements
+            posted_ajes = engagement.adjustments.filter(is_posted=True)
+            posted_pnl_delta = Decimal('0.00')
+            seen_posted_keys = set()
+            for a in posted_ajes:
+                key = (str(a.total_debit), a.title.strip().lower()[:25])
+                if key not in seen_posted_keys:
+                    seen_posted_keys.add(key)
+                    posted_pnl_delta += Decimal(str(a.pnl_impact or '0.00'))
+
+            if posted_pnl_delta != Decimal('0.00'):
+                pl_d = fin_statements.setdefault('profit_and_loss', {})
+                exp_d = pl_d.setdefault('expenses', {})
+                old_dep = Decimal(str(exp_d.get('depreciation_and_amortization', '0.00')))
+                new_dep = max(Decimal('0.00'), old_dep - posted_pnl_delta)
+                exp_d['depreciation_and_amortization'] = str(new_dep)
+                exp_d['depreciation_amortization'] = str(new_dep)
+                old_tot_exp = Decimal(str(exp_d.get('total_expenses', '0.00')))
+                exp_d['total_expenses'] = str(max(Decimal('0.00'), old_tot_exp - posted_pnl_delta))
+                new_pbt = Decimal(str(pl_d.get('profit_before_tax', '0.00'))) + posted_pnl_delta
+                new_pat = Decimal(str(pl_d.get('profit_after_tax', '0.00'))) + posted_pnl_delta
+                pl_d['profit_before_tax'] = str(new_pbt)
+                pl_d['pbt'] = str(new_pbt)
+                pl_d['profit_after_tax'] = str(new_pat)
+                pl_d['pat'] = str(new_pat)
+
+                bs_d = fin_statements.setdefault('balance_sheet', {})
+                eq_d = bs_d.setdefault('equity_and_liabilities', {})
+                sf_d = eq_d.setdefault('shareholders_funds', {})
+                sf_d['reserves_and_surplus'] = str(Decimal(str(sf_d.get('reserves_and_surplus', '0.00'))) + posted_pnl_delta)
+                sf_d['total'] = str(Decimal(str(sf_d.get('total', '0.00'))) + posted_pnl_delta)
+                new_eq_liab = Decimal(str(bs_d.get('total_equity_and_liabilities', '0.00'))) + posted_pnl_delta
+                eq_d['total_equity_and_liabilities'] = str(new_eq_liab)
+                bs_d['total_equity_and_liabilities'] = str(new_eq_liab)
+
+                as_d = bs_d.setdefault('assets', {})
+                nca_d = as_d.setdefault('non_current_assets', {})
+                new_ppe = max(Decimal('0.00'), Decimal(str(nca_d.get('property_plant_and_equipment', '0.00'))) + posted_pnl_delta)
+                nca_d['property_plant_and_equipment'] = str(new_ppe)
+                nca_d['property_plant_equipment'] = str(new_ppe)
+                nca_d['total'] = str(Decimal(str(nca_d.get('total', '0.00'))) + posted_pnl_delta)
+                new_assets = Decimal(str(bs_d.get('total_assets', '0.00'))) + posted_pnl_delta
+                as_d['total_assets'] = str(new_assets)
+                bs_d['total_assets'] = str(new_assets)
+
             pl = fin_statements.get('profit_and_loss', {})
             bs = fin_statements.get('balance_sheet', {})
             eq_liab = bs.get('equity_and_liabilities', {})
@@ -339,9 +394,10 @@ class ConsolidatedAuditReportBuilder:
             f"UNBALANCED (Variance: ₹{bs_variance:,.2f})" if fin_statements else "NOT_COMPUTED"
         )
 
-        # Proposed Adjustments (AJE) Impact Layer & Pro-Forma Recalculation
+        # Proposed Adjustments (AJE) Impact Layer & Pro-Forma Recalculation (unposted only)
         pending_ajes = engagement.adjustments.filter(is_posted=False)
         dep_adj = Decimal('0.00')
+        pending_pnl_delta = Decimal('0.00')
         seen_dep_keys = set()
         for a in pending_ajes:
             if 'dep' in a.title.lower() or 'dep' in a.reason.lower():
@@ -349,26 +405,42 @@ class ConsolidatedAuditReportBuilder:
                 if key not in seen_dep_keys:
                     seen_dep_keys.add(key)
                     dep_adj += a.total_debit
+                    pending_pnl_delta += Decimal(str(a.pnl_impact or -a.total_debit))
 
-        if dep_adj == Decimal('0.00'):
+        if dep_adj == Decimal('0.00') and not engagement.adjustments.filter(is_posted=True).exists():
             far_dep_excs = engagement.exceptions.filter(rule_code='RULE_DEPRECIATION_VARIANCE').first()
             if far_dep_excs and far_dep_excs.amount_involved > Decimal('0.00'):
                 dep_adj = far_dep_excs.amount_involved
+                pending_pnl_delta = -dep_adj
 
-        adj_expense_total = expense_total + dep_adj
-        adj_net_profit = net_profit - dep_adj
-        adj_ppe_total = max(Decimal('0.00'), ppe_total - dep_adj)
-        adj_assets_total = max(Decimal('0.00'), assets_total - dep_adj)
-        adj_equity_total = equity_total - dep_adj
+        adj_expense_total = expense_total - pending_pnl_delta
+        adj_net_profit = net_profit + pending_pnl_delta
+        adj_ppe_total = ppe_total + pending_pnl_delta
+        adj_assets_total = assets_total + pending_pnl_delta
+        adj_equity_total = equity_total + pending_pnl_delta
         adj_eq_liab_total = adj_equity_total + liabilities_total
 
         # Audit Lineage Tracking for every Financial Statement figure
-        doc_names = list(engagement.documents.values_list('original_filename', flat=True))
-        primary_tb_doc = next((d for d in doc_names if 'tb' in d.lower() or 'trial' in d.lower()), doc_names[0] if doc_names else "Uploaded Trial Balance")
-        primary_bank_doc = next((d for d in doc_names if 'bank' in d.lower() or 'stmt' in d.lower() or 'passbook' in d.lower()), primary_tb_doc)
-        primary_far_doc = next((d for d in doc_names if 'far' in d.lower() or 'asset' in d.lower()), primary_tb_doc)
-        primary_rec_doc = next((d for d in doc_names if 'debtor' in d.lower() or 'rec' in d.lower() or 'ar' in d.lower()), primary_tb_doc)
-        primary_pay_doc = next((d for d in doc_names if 'creditor' in d.lower() or 'pay' in d.lower() or 'ap' in d.lower()), primary_tb_doc)
+        docs_meta = list(engagement.documents.values_list('document_type', 'original_filename'))
+        def _pick_doc(preferred_types, name_keywords, fallback="Uploaded Trial Balance"):
+            for dtype, fname in docs_meta:
+                if dtype in preferred_types:
+                    return fname
+            for _, fname in docs_meta:
+                low = fname.lower()
+                if any(k in low for k in name_keywords):
+                    return fname
+            return docs_meta[0][1] if docs_meta else fallback
+
+        primary_tb_doc = _pick_doc(('TRIAL_BALANCE', 'GENERAL_LEDGER'), ('tb', 'trial', 'general_ledger', 'ledger'))
+        primary_bank_doc = _pick_doc(('BANK_STATEMENT',), ('bank', 'stmt', 'passbook'), primary_tb_doc)
+        primary_far_doc = _pick_doc(('FIXED_ASSET_REGISTER',), ('far', 'asset'), primary_tb_doc)
+        primary_rec_doc = _pick_doc(('SUBLEDGER_AGING',), ('debtor', 'rec', 'ar'), primary_tb_doc)
+        primary_pay_doc = _pick_doc(('SUBLEDGER_AGING',), ('creditor', 'pay', 'ap'), primary_tb_doc)
+
+        def _group_codes(target_groups, fallback_codes):
+            codes = [a.code for a in accounts if a.coa and a.coa.schedule_iii_group in target_groups and a.code]
+            return codes[:20] if codes else fallback_codes
 
         has_fin = bool(fin_statements is not None)
         audit_lineage = {
@@ -378,9 +450,9 @@ class ConsolidatedAuditReportBuilder:
                 'is_calculated': has_fin and (revenue_total > Decimal('0.00')),
                 'source_document': primary_tb_doc,
                 'source_sheet': 'Trial Balance / P&L Group',
-                'source_account_codes': ['3001', '3002'] if accounts.exists() else ['Turnover_Ledgers'],
+                'source_account_codes': _group_codes({'REVENUE_OPERATIONS'}, ['None_Present']),
                 'calculation_method': 'Sum of Schedule III Division I operating turnover closing credits less debit returns',
-                'review_status': 'VERIFIED_FROM_TB' if has_fin else 'INSUFFICIENT_DATA_PENDING_UPLOAD'
+                'review_status': 'CALCULATED_FROM_TB' if has_fin else 'INSUFFICIENT_DATA_PENDING_UPLOAD'
             },
             'total_expenses': {
                 'head': 'Operating & Administrative Expenses',
@@ -388,9 +460,9 @@ class ConsolidatedAuditReportBuilder:
                 'is_calculated': has_fin and (expense_total > Decimal('0.00')),
                 'source_document': primary_tb_doc,
                 'source_sheet': 'Trial Balance / P&L Group',
-                'source_account_codes': ['4001', '4101', '4102', '4103', '4201'] if accounts.exists() else ['Expense_Ledgers'],
+                'source_account_codes': _group_codes({'COST_OF_MATERIALS', 'EMPLOYEE_BENEFITS', 'FINANCE_COSTS', 'DEPRECIATION_AMORT', 'OTHER_EXPENSES'}, ['Expense_Ledgers']),
                 'calculation_method': 'Sum of employee benefits, operating, administrative, finance and depreciation debits',
-                'review_status': 'VERIFIED_FROM_TB' if has_fin else 'INSUFFICIENT_DATA_PENDING_UPLOAD'
+                'review_status': 'CALCULATED_FROM_TB' if has_fin else 'INSUFFICIENT_DATA_PENDING_UPLOAD'
             },
             'net_profit_loss': {
                 'head': 'Net Profit / (Loss) Before Tax',
@@ -400,7 +472,7 @@ class ConsolidatedAuditReportBuilder:
                 'source_sheet': 'Schedule III P&L Statement',
                 'source_account_codes': ['P&L_Equation'],
                 'calculation_method': 'Total Revenue from Operations minus Total Expenses',
-                'review_status': 'MATHEMATICALLY_VERIFIED' if has_fin else 'INSUFFICIENT_DATA_PENDING_UPLOAD'
+                'review_status': 'MATHEMATICAL_CHECK_FROM_TB' if has_fin else 'INSUFFICIENT_DATA_PENDING_UPLOAD'
             },
             'property_plant_equipment': {
                 'head': 'Property, Plant and Equipment (Gross Block)',
@@ -408,9 +480,9 @@ class ConsolidatedAuditReportBuilder:
                 'is_calculated': has_fin and (ppe_total > Decimal('0.00')),
                 'source_document': primary_far_doc,
                 'source_sheet': 'Fixed Asset Register / Schedule III PPE',
-                'source_account_codes': ['1001', '1002'] if accounts.exists() else ['Fixed_Assets'],
+                'source_account_codes': _group_codes({'PPE', 'INTANGIBLE'}, ['None_Present']),
                 'calculation_method': 'Sum of tangible asset capitalized acquisition costs less accumulated depreciation',
-                'review_status': 'VERIFIED_FROM_FAR' if engagement.fixed_assets.exists() else ('VERIFIED_FROM_TB' if has_fin else 'INSUFFICIENT_DATA_PENDING_UPLOAD')
+                'review_status': 'CALCULATED_FROM_FAR_PENDING_REVIEW' if engagement.fixed_assets.exists() else ('CALCULATED_FROM_TB' if has_fin else 'INSUFFICIENT_DATA_PENDING_UPLOAD')
             },
             'trade_receivables': {
                 'head': 'Trade Receivables (Sundry Debtors)',
@@ -418,9 +490,9 @@ class ConsolidatedAuditReportBuilder:
                 'is_calculated': has_fin and (receivables_total > Decimal('0.00')),
                 'source_document': primary_rec_doc,
                 'source_sheet': 'Debtors Aging / Schedule III Current Assets',
-                'source_account_codes': ['1301', '1302'] if accounts.exists() else ['Debtors_Ledgers'],
+                'source_account_codes': _group_codes({'TRADE_RECEIVABLES'}, ['None_Present']),
                 'calculation_method': 'Sum of closing debit balances of customer trade receivables',
-                'review_status': 'VERIFIED_FROM_SUBLEDGER' if engagement.aging_items.filter(item_type='RECEIVABLE').exists() else ('VERIFIED_FROM_TB' if has_fin else 'INSUFFICIENT_DATA_PENDING_UPLOAD')
+                'review_status': 'CALCULATED_FROM_SUBLEDGER_PENDING_REVIEW' if engagement.aging_items.filter(item_type='RECEIVABLE').exists() else ('CALCULATED_FROM_TB' if has_fin else 'INSUFFICIENT_DATA_PENDING_UPLOAD')
             },
             'cash_and_bank_balances': {
                 'head': 'Cash & Cash Equivalents (Bank Balances)',
@@ -428,9 +500,9 @@ class ConsolidatedAuditReportBuilder:
                 'is_calculated': has_fin and (cash_total > Decimal('0.00')),
                 'source_document': primary_bank_doc,
                 'source_sheet': 'Bank Passbook / Cashbook Ledger',
-                'source_account_codes': ['1401', '1402', '1403'] if accounts.exists() else ['Bank_Accounts'],
+                'source_account_codes': _group_codes({'CASH_EQUIVALENTS', 'CASH_CASH_EQUIVALENTS'}, ['Bank_Accounts']),
                 'calculation_method': 'Sum of closing ledger bank balances and physical petty cash in hand',
-                'review_status': 'RECONCILED_WITH_BRS' if (brs and brs.status == 'BALANCED') else ('REVIEW_REQUIRED' if brs else ('VERIFIED_FROM_TB' if has_fin else 'INSUFFICIENT_DATA_PENDING_UPLOAD'))
+                'review_status': 'ARITHMETIC_STATUS_BALANCED_REVIEW_PENDING' if (brs and brs.status == 'BALANCED') else ('REVIEW_REQUIRED' if brs else ('CALCULATED_FROM_TB' if has_fin else 'INSUFFICIENT_DATA_PENDING_UPLOAD'))
             },
             'trade_payables': {
                 'head': 'Trade Payables (Sundry Creditors)',
@@ -438,9 +510,9 @@ class ConsolidatedAuditReportBuilder:
                 'is_calculated': has_fin and (payables_total > Decimal('0.00')),
                 'source_document': primary_pay_doc,
                 'source_sheet': 'Creditors Aging / Schedule III Current Liabilities',
-                'source_account_codes': ['2201', '2202'] if accounts.exists() else ['Creditors_Ledgers'],
+                'source_account_codes': _group_codes({'TRADE_PAYABLES'}, ['Creditors_Ledgers']),
                 'calculation_method': 'Sum of closing credit balances of supplier and vendor trade payables',
-                'review_status': 'VERIFIED_FROM_SUBLEDGER' if engagement.aging_items.filter(item_type='PAYABLE').exists() else ('VERIFIED_FROM_TB' if has_fin else 'INSUFFICIENT_DATA_PENDING_UPLOAD')
+                'review_status': 'CALCULATED_FROM_SUBLEDGER_PENDING_REVIEW' if engagement.aging_items.filter(item_type='PAYABLE').exists() else ('CALCULATED_FROM_TB' if has_fin else 'INSUFFICIENT_DATA_PENDING_UPLOAD')
             },
             'total_equity': {
                 'head': "Shareholders' Equity & Reserves",
@@ -448,9 +520,9 @@ class ConsolidatedAuditReportBuilder:
                 'is_calculated': has_fin and (equity_total > Decimal('0.00')),
                 'source_document': primary_tb_doc,
                 'source_sheet': 'Share Capital Schedule / Schedule III Balance Sheet',
-                'source_account_codes': ['2001', '2002'] if accounts.exists() else ['Equity_Ledgers'],
+                'source_account_codes': _group_codes({'SHARE_CAPITAL', 'RESERVES_SURPLUS'}, ['Equity_Ledgers']),
                 'calculation_method': 'Paid-up equity share capital plus retained earnings and reserves surplus',
-                'review_status': 'VERIFIED_FROM_TB' if has_fin else 'INSUFFICIENT_DATA_PENDING_UPLOAD'
+                'review_status': 'CALCULATED_FROM_TB' if has_fin else 'INSUFFICIENT_DATA_PENDING_UPLOAD'
             }
         }
 
@@ -558,6 +630,20 @@ class ConsolidatedAuditReportBuilder:
             }
         }
 
+        from apps.audit.advanced_engines import (
+            AdjustedTrialBalanceEngine,
+            AuditSamplingEngine,
+            BenfordAuditEngine,
+            CashFlowEngine,
+            IncomeTaxAndDisclosureEngine,
+        )
+
+        # Build Cash Flow Statement & attach to Section C
+        cash_flow_statement = CashFlowEngine.compute_cash_flow(engagement, section_c)
+        section_c['cash_flow_statement'] = cash_flow_statement
+        if isinstance(fin_statements, dict):
+            fin_statements['cash_flow_statement'] = cash_flow_statement
+
         # ---------------------------------------------------------
         # SECTION D: Document Coverage and Data Quality
         # ---------------------------------------------------------
@@ -603,6 +689,8 @@ class ConsolidatedAuditReportBuilder:
             'unusual_transactions_count': unusual_txns.count(),
             'ledger_to_tb_reconciliation': "VERIFIED_CONSISTENT" if (tb and tb.is_balanced) else "VARIANCE_IDENTIFIED"
         }
+
+        section_e['adjusted_trial_balance'] = AdjustedTrialBalanceEngine.build(engagement)
 
         # ---------------------------------------------------------
         # SECTION F: Bank & Cross-Document Reconciliation
@@ -680,9 +768,10 @@ class ConsolidatedAuditReportBuilder:
         tb_msme_amt = Decimal('0.00')
         if tb and tb.accounts_snapshot:
             for acc in tb.accounts_snapshot:
-                code_str = str(acc.get('account_code') or '')
+                if acc.get('schedule_iii_group') != 'TRADE_PAYABLES':
+                    continue
                 name_str = str(acc.get('account_name') or '').lower()
-                if code_str == '200200' or 'msme' in name_str or 'micro' in name_str:
+                if 'msme' in name_str or 'micro' in name_str or 'small enterprise' in name_str:
                     cr_v = Decimal(str(acc.get('credit') or '0.00'))
                     dr_v = Decimal(str(acc.get('debit') or '0.00'))
                     tb_msme_amt += abs(cr_v - dr_v)
@@ -692,10 +781,12 @@ class ConsolidatedAuditReportBuilder:
         tb_other_pay_fallback = sum(
             (l.closing_balance for l in LedgerAccount.objects.filter(
                 company=engagement.company, coa__schedule_iii_group='TRADE_PAYABLES'
-            ).exclude(code='200200').exclude(name__icontains='msme')),
+            ).exclude(name__icontains='msme').exclude(name__icontains='micro')),
             Decimal('0.00')
         )
         tb_tot_payables = payables_total if payables_total > Decimal('0.00') else (tb_msme_amt + tb_other_pay_fallback)
+        if tb_msme_amt > tb_tot_payables and tb_tot_payables > Decimal('0.00'):
+            tb_msme_amt = msme_total_outstanding if msme_total_outstanding <= tb_tot_payables else Decimal('0.00')
         tb_other_pay_amt = max(Decimal('0.00'), tb_tot_payables - tb_msme_amt)
 
         ppe_ledgers = LedgerAccount.objects.filter(
@@ -812,6 +903,8 @@ class ConsolidatedAuditReportBuilder:
             'assets_schedule': assets_schedule
         }
 
+        tax_disclosures = IncomeTaxAndDisclosureEngine.compute(engagement, section_c, section_g)
+
         # ---------------------------------------------------------
         # SECTION H: India-Specific Tax & Compliance Workflows
         # ---------------------------------------------------------
@@ -839,9 +932,12 @@ class ConsolidatedAuditReportBuilder:
             'form_3cd_clauses_count': form_3cd_clauses.count(),
             'form_3cd_review_required_count': form_3cd_clauses.filter(compliance_status='REVIEW_REQUIRED').count(),
             'form_3cd_compliant_count': form_3cd_clauses.filter(compliance_status__in=['COMPLIANT', 'CLEARED', 'VERIFIED']).count(),
-            'section_43bh_msme_compliance': "ASSESSED_DISALLOWANCE_IDENTIFIED" if overdue_43bh.exists() else ("REVIEW_REQUIRED" if not pay_aging.exists() else "SATISFACTORY"),
-            'section_40a3_cash_payments': "EXCEPTIONS_REPORTED_UNDER_CLAUSE_21D" if engagement.exceptions.filter(rule_code='SEC-40A3').exists() else ("REVIEW_REQUIRED" if not engagement.transactions.exists() else "CLEARED")
+            'section_43bh_msme_compliance': "DISALLOWANCE_CANDIDATE_REVIEW_REQUIRED" if overdue_43bh.exists() else "REVIEW_REQUIRED",
+            'section_40a3_cash_payments': "EXCEPTION_CANDIDATE_REVIEW_REQUIRED" if engagement.exceptions.filter(rule_code='SEC-40A3').exists() else "REVIEW_REQUIRED"
         }
+
+        section_h['tax_computation'] = tax_disclosures['tax_computation']
+        section_g['notes_to_accounts'] = tax_disclosures['notes_to_accounts']
 
         # ---------------------------------------------------------
         # SECTION I: Audit Procedures and Results
@@ -868,7 +964,9 @@ class ConsolidatedAuditReportBuilder:
             'has_data': len(proc_list) > 0,
             'is_applicable': len(proc_list) > 0,
             'total_procedures_count': len(proc_list),
-            'procedures': proc_list
+            'procedures': proc_list,
+            'benford_analysis': BenfordAuditEngine.analyze_transactions(engagement),
+            'audit_sampling': AuditSamplingEngine.generate_samples(engagement),
         }
 
         # ---------------------------------------------------------
@@ -969,6 +1067,7 @@ class ConsolidatedAuditReportBuilder:
             'is_applicable': True,
             'total_adjustments_count': len(aje_list),
             'adjustments': aje_list,
+            'adjusted_trial_balance': section_e.get('adjusted_trial_balance', {}),
             'status': "NO_ADJUSTMENTS_REQUIRED" if len(aje_list) == 0 else "ADJUSTMENTS_PENDING_APPROVAL"
         }
 
@@ -1004,21 +1103,21 @@ class ConsolidatedAuditReportBuilder:
         # SECTION N: Final Review, Disclaimers & Limitations
         # ---------------------------------------------------------
         tb_verified_text = (
-            "Double-entry mathematical roll-forward and TB balance verified."
+            "Trial Balance debit/credit arithmetic is in balance; account classification and underlying evidence remain subject to review."
             if (tb and tb.is_balanced and Decimal(str(tb.difference_amount or '0.00')) == Decimal('0.00'))
             else f"Trial Balance disequilibrium: TB variance ₹{abs(tb.difference_amount if tb else Decimal('0.00')):,.2f} violates double-entry equilibrium."
         )
 
         brs_verified_text = (
-            "Bank reconciliation statement clearance verified against passbook records."
+            "Bank reconciliation arithmetic is marked balanced; this is not independent bank evidence verification."
             if (brs and brs.status == 'BALANCED' and brs_unmatched == 0 and brs_unrec_diff == Decimal('0.00'))
             else f"Bank reconciliation: UNRESOLVED ({brs_unmatched} unmatched item(s), ₹{brs_unrec_diff:,.2f} variance - clearance pending)."
         )
 
         rev_verified_text = (
-            "Revenue occurrence and cut-off verified against GSTR-1 outward returns and sales registers."
-            if (has_gstr1 or has_sales_reg)
-            else "Revenue verification: UNVERIFIED (mandatory GSTR-1 outward returns / sales registers missing)."
+            "Revenue verification: VERIFIED against GSTR-1 outward returns / Sales Register evidence."
+            if (has_gstr1 or has_sales_reg) else
+            "Revenue verification: UNVERIFIED (GSTR-1 outward returns / E-way bills / Sales Register evidence pending)."
         )
 
         section_n = {
@@ -1030,9 +1129,9 @@ class ConsolidatedAuditReportBuilder:
                 tb_verified_text,
                 brs_verified_text,
                 rev_verified_text,
-                "Fixed Asset Register and dual Schedule II vs Section 32 depreciation recalculated.",
-                "Subledger aging schedules and Section 43B(h) MSMED thresholds screened.",
-                "CARO 2020 21 clauses and Form 3CD tax audit clauses evaluated."
+                "Fixed asset depreciation calculations are provisional and depend on the accuracy and completeness of source inputs.",
+                "Subledger and statutory compliance conclusions require source evidence and auditor review.",
+                "CARO and Form 3CD clauses are draft screening outputs, not verified compliance conclusions."
             ],
             'statutory_auditor_disclaimer': (
                 "STATUTORY AUDITOR MANDATORY DISCLAIMER: This document is an automated draft audit and accounting scrutiny "
@@ -1054,6 +1153,9 @@ class ConsolidatedAuditReportBuilder:
                 'udin': getattr(engagement, 'udin', '') or (getattr(engagement, 'finalization_metadata', {}) or {}).get('udin', '') or ("To be obtained by practicing CA via official ICAI portal (udin.icai.org)" if not is_final_certified else "VERIFIED_ICAI_PORTAL_UDIN"),
                 'udin_status': "VERIFIED_ON_OFFICIAL_PORTAL" if (is_final_certified and getattr(engagement, 'udin', '')) else ("PENDING_OFFICIAL_ICAI_GENERATION" if not is_final_certified else "VERIFIED_ON_OFFICIAL_PORTAL"),
                 'udin_policy_notice': "In accordance with ICAI mandates, official UDINs must be generated directly on the ICAI portal by the signing CA. Software-generated or simulated UDINs are strictly prohibited.",
+                'opinion_type': recorded_opinion,
+                'basis_for_opinion': recorded_basis,
+                'sa705_scope_limitations': fin_meta.get('sa705_scope_limitations') or gate_result.get('sa705_scope_limitations', []),
                 'report_reference': f"CAPTRIX/{'FINAL' if is_final_certified else 'DRAFT'}/{engagement.id}/{timezone.now().strftime('%Y%m%d')}",
                 'place': "Mumbai, India",
                 'date': engagement.finalized_at.strftime('%d-%b-%Y') if (engagement.finalized_at and is_final_certified) else timezone.now().strftime('%d-%b-%Y')
@@ -1080,6 +1182,8 @@ class ConsolidatedAuditReportBuilder:
             'engagement_id': engagement.id,
             'company_name': company.name,
             'financial_year': fy.label,
+            'report_status': 'FINAL_APPROVED_AUDIT_REPORT' if is_final_certified else 'DRAFT_INDEPENDENT_AUDIT_REPORT',
+            'is_finalized': is_final_certified,
             'generated_at': now_iso,
             'meta': {
                 'company_name': company.name,
@@ -1087,6 +1191,9 @@ class ConsolidatedAuditReportBuilder:
                 'generated_at': now_iso,
                 'engagement_id': engagement.id,
                 'is_final_certified': is_final_certified,
+                'opinion_type': recorded_opinion,
+                'basis_for_opinion': recorded_basis,
+                'sa705_scope_limitations': fin_meta.get('sa705_scope_limitations') or gate_result.get('sa705_scope_limitations', []),
                 'opinion_readiness': "FINAL_CERTIFIED_OPINION" if is_final_certified else "DRAFT_PENDING_PROFESSIONAL_REVIEW",
                 'integrity_gate_passed': gate_result.get('is_ready_for_final_issue', False),
                 'blockers': gate_result.get('blockers', []),

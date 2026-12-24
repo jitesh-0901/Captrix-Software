@@ -15,13 +15,17 @@ import {
 } from 'lucide-react';
 import { Header } from '../components/Header';
 import { api } from '../services/api';
-import { Engagement } from '../types';
+import { Company, Engagement } from '../types';
 import { useNavigate } from 'react-router-dom';
 
 export const EngagementsPage: React.FC = () => {
   const navigate = useNavigate();
   const [engagements, setEngagements] = useState<Engagement[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [companies, setCompanies] = useState<Company[]>([]);
+  const [showCreate, setShowCreate] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState('');
 
   const loadData = async () => {
     setIsLoading(true);
@@ -37,7 +41,31 @@ export const EngagementsPage: React.FC = () => {
 
   useEffect(() => {
     loadData();
+    api.getCompanies().then(setCompanies);
   }, []);
+
+  const handleCreateEngagement = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setCreating(true);
+    setCreateError('');
+    const form = new FormData(event.currentTarget);
+    try {
+      await api.createEngagementWorkspace({
+        company: Number(form.get('company')),
+        title: String(form.get('title') || ''),
+        engagement_type: String(form.get('engagement_type') || ''),
+        fy_label: String(form.get('fy_label') || ''),
+        start_date: String(form.get('start_date') || ''),
+        end_date: String(form.get('end_date') || ''),
+      });
+      setShowCreate(false);
+      await loadData();
+    } catch (error) {
+      setCreateError(error instanceof Error ? error.message : 'Unable to create engagement.');
+    } finally {
+      setCreating(false);
+    }
+  };
 
   const formatCurrency = (val: string | number) => {
     const num = Number(val) || 0;
@@ -71,13 +99,24 @@ export const EngagementsPage: React.FC = () => {
           </div>
 
           <button
-            onClick={() => navigate('/upload')}
+            onClick={() => setShowCreate((shown) => !shown)}
             className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-semibold flex items-center gap-2 shadow-xs transition cursor-pointer"
           >
             <Plus className="w-4 h-4" />
-            New Document Batch
+            {showCreate ? 'Cancel' : 'Create Engagement'}
           </button>
         </div>
+
+        {showCreate && <form onSubmit={handleCreateEngagement} className="bg-white rounded-2xl border border-slate-200 p-5 grid md:grid-cols-3 gap-4">
+          <label className="text-xs font-semibold text-slate-700">Company<select required name="company" defaultValue="" className="mt-1 w-full border rounded-lg p-2"><option value="" disabled>Select assigned company</option>{companies.map((company) => <option key={company.id} value={company.id}>{company.name} ({company.jurisdiction_code}/{company.functional_currency})</option>)}</select></label>
+          <label className="text-xs font-semibold text-slate-700">Engagement title<input required name="title" className="mt-1 w-full border rounded-lg p-2" /></label>
+          <label className="text-xs font-semibold text-slate-700">Engagement type<select name="engagement_type" className="mt-1 w-full border rounded-lg p-2"><option value="STATUTORY">Statutory audit</option><option value="TAX_AUDIT">Tax audit</option><option value="INTERNAL">Internal audit</option><option value="BANK_AUDIT">Bank audit</option><option value="STOCK_AUDIT">Stock audit</option><option value="LLP_AUDIT">LLP audit</option><option value="BRS_REVIEW">BRS review</option><option value="GST_AUDIT">GST audit</option></select></label>
+          <label className="text-xs font-semibold text-slate-700">Financial year label<input required name="fy_label" placeholder="FY 2025-26" className="mt-1 w-full border rounded-lg p-2" /></label>
+          <label className="text-xs font-semibold text-slate-700">Period start<input required type="date" name="start_date" className="mt-1 w-full border rounded-lg p-2" /></label>
+          <label className="text-xs font-semibold text-slate-700">Period end<input required type="date" name="end_date" className="mt-1 w-full border rounded-lg p-2" /></label>
+          <div className="md:col-span-3 flex items-center gap-3"><button disabled={creating || companies.length === 0} className="px-4 py-2 rounded-lg bg-blue-600 text-white text-sm disabled:opacity-50">{creating ? 'Saving…' : 'Create engagement'}</button>{companies.length === 0 && <span className="text-xs text-slate-500">Create or get assigned to a company first.</span>}</div>
+          {createError && <p role="alert" className="md:col-span-3 text-sm text-rose-700">{createError}</p>}
+        </form>}
 
         {/* Engagements List */}
         {isLoading ? (
@@ -90,7 +129,7 @@ export const EngagementsPage: React.FC = () => {
             <Briefcase className="w-10 h-10 mx-auto text-slate-300 mb-3" />
             <h3 className="text-base font-semibold text-slate-800">No Engagements Created Yet</h3>
             <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
-              Engagements are automatically created or bound during document upload and processing runs.
+              Create an engagement and financial period first. Uploads then bind to that assigned workspace.
             </p>
           </div>
         ) : (
@@ -115,12 +154,12 @@ export const EngagementsPage: React.FC = () => {
                       <div className="flex items-center gap-3 text-xs text-slate-500 mt-0.5">
                         <span className="flex items-center gap-1">
                           <Building2 className="w-3.5 h-3.5 text-slate-400" />
-                          {eng.company_name || 'Apex Infotech Pvt Ltd'}
+                          {eng.company_name || 'Unassigned Client Entity'}
                         </span>
                         <span>•</span>
                         <span className="flex items-center gap-1">
                           <Calendar className="w-3.5 h-3.5 text-slate-400" />
-                          {eng.fy_label || 'FY 2024-25'}
+                          {eng.fy_label || 'Period Pending'}
                         </span>
                       </div>
                     </div>
